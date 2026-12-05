@@ -1,10 +1,14 @@
+use std::sync::Arc;
+
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
 use crate::pkg::tokio_helpers;
 use crate::pulse_db::rpc::v1::proto::pulse::pulse_connect_client::PulseConnectClient;
 use crate::pulse_db::rpc::v1::proto::pulse::ConnectWorkerRequest;
+use crate::pulse_worker::function::TaskFunction;
 use crate::pulse_worker::worker::config::WorkerConfig;
+use crate::pulse_worker::worker::registry::{FunctionRegistry, RegistryError};
 
 #[derive(Debug, thiserror::Error)]
 pub enum WorkerError {
@@ -18,6 +22,8 @@ pub struct Worker {
     config: WorkerConfig,
 
     id: uuid::Uuid,
+
+    registry: FunctionRegistry,
 }
 
 impl Worker {
@@ -25,7 +31,19 @@ impl Worker {
         Self {
             config,
             id: uuid::Uuid::new_v4(),
+            registry: FunctionRegistry::new(),
         }
+    }
+
+    /// Registers a function this worker can run. Fails if a function with the same name is
+    /// already registered.
+    pub fn register(mut self, function: Arc<dyn TaskFunction>) -> Result<Self, RegistryError> {
+        self.registry.register(function)?;
+        Ok(self)
+    }
+
+    pub fn registry(&self) -> &FunctionRegistry {
+        &self.registry
     }
 
     pub fn id_name(&self) -> String {
