@@ -35,6 +35,8 @@ pub enum WorkerConfigError {
     Io(#[from] std::io::Error),
     #[error("Serde error occurred: {0}")]
     Serde(#[from] serde_json::Error),
+    #[error("data_dir must be non-empty")]
+    DataDirIsEmpty,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,6 +51,8 @@ pub enum LogLevel {
 pub struct WorkerConfig {
     pub log_level: LogLevel,
     pub server_address: String,
+    /// Directory holding the catalog manifest and table files.
+    pub data_dir: String,
 }
 
 impl WorkerConfig {
@@ -63,6 +67,9 @@ impl WorkerConfig {
     }
 
     pub fn validate(&self) -> Result<(), WorkerConfigError> {
+        if self.data_dir.is_empty() {
+            return Err(WorkerConfigError::DataDirIsEmpty);
+        }
         Ok(())
     }
 
