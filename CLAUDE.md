@@ -9,7 +9,8 @@ The agreed v1 design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); follow 
 
 - `src/lib.rs` - library root
 - `src/bin/main.rs` - db worker binary (`main`)
-- `src/pulse_db/` - db worker and the gRPC server (`rpc/v1`)
+- `src/pulse_db/` - db worker, the gRPC server (`rpc/v1`) and the catalog (`catalog`, persisted to
+  `<data_dir>/catalog.json`)
 - `src/pulse_worker/` - client worker
 - `src/pkg/` - tokio helpers, Arrow IPC helpers (`arrow_ipc`), shared test utilities (`test_utils`)
 - `proto/v1/pulse.proto` - gRPC service definition
@@ -45,7 +46,8 @@ cargo run --example pulse_worker -- --config-file examples/config/pulse_worker_c
 ```
 
 The db worker listens on `0.0.0.0:7001`; the client connects to `http://127.0.0.1:7001`. Config is JSON
-with `log_level` (`DEBUG|INFO|WARN|ERROR`) and `server_address`, plus `name` for the client.
+with `log_level` (`DEBUG|INFO|WARN|ERROR`) and `server_address`, plus `data_dir` for the db worker
+and `name` for the client.
 Stop either with Ctrl-C.
 
 ## Conventions
