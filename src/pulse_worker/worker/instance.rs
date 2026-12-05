@@ -35,7 +35,7 @@ impl Worker {
     pub async fn run(&self, ct: CancellationToken) -> Result<(), WorkerError> {
         tokio_helpers::cancel_on_ctrl_c(ct.clone());
 
-        info!("connecting to {}", self.config.server_address);
+        info!("attempting to connect to {}", self.config.server_address);
 
         // server_address must include the scheme, e.g. "http://127.0.0.1:7001"
         let mut pulse_client = PulseConnectClient::connect(self.config.server_address.clone())
@@ -51,7 +51,7 @@ impl Worker {
             .into_inner();
 
         info!(
-            "connected to {} with id: {}",
+            "connected to {} with pulse worker id: {}",
             self.config.server_address, connect_resp.id
         );
 
