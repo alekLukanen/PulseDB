@@ -3,6 +3,8 @@
 Rust (edition 2021) crate `pulse`. It contains a tonic/gRPC "PulseDB" database worker (binary `main`)
 and a `pulse_worker` client worker that connects to it via the `ConnectWorker` RPC.
 
+The agreed v1 design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); follow it for v1 work.
+
 ## Layout
 
 - `src/lib.rs` - library root
