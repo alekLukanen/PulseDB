@@ -290,7 +290,7 @@ after `task_stop_grace` (worker config).
 ## 9. Storage (`src/pulse_db/storage/`)
 
 - Tables are stored as Parquet through opendal's `fs` service rooted at `data_dir`, so S3 can be
-  added later. Files are named `tables/<table>/<commit_seq>-<uuid>.parquet`.
+  added later. Files are named `tables/<table>/<uuid>.parquet` (the `commit_seq` is assigned only when the catalog records the commit, after the file is written).
 - Write path:
   1. write the Parquet file;
   2. record the commit in the catalog, which assigns `commit_seq` and `commit_ts`;
