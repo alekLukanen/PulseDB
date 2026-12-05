@@ -11,7 +11,7 @@ The agreed v1 design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); follow 
 - `src/bin/main.rs` - db worker binary (`main`)
 - `src/pulse_db/` - db worker and the gRPC server (`rpc/v1`)
 - `src/pulse_worker/` - client worker
-- `src/pkg/` - tokio helpers
+- `src/pkg/` - tokio helpers, Arrow IPC helpers (`arrow_ipc`), shared test utilities (`test_utils`)
 - `proto/v1/pulse.proto` - gRPC service definition
 - `build.rs` - proto codegen
 - `examples/` - `pulse_worker.rs` example client; configs in `examples/config/*.json`
@@ -30,7 +30,7 @@ Stable Rust toolchain (verified with 1.92; no `rust-toolchain` file) and `protoc
 ## Commands
 
 - `cargo build` - also regenerates the proto code
-- `cargo test` - there are currently no tests (0 run, passes)
+- `cargo test` - runs unit tests (live in sibling `test_<module>.rs` files)
 - `cargo fmt` / `cargo fmt --check` - `--check` currently fails only on the generated `pulse.rs`
   (prost output is not rustfmt-clean; the next build rewrites it). Do not commit formatting changes to it.
 - `cargo clippy --all-targets` - builds with a few existing warnings (`len_zero`, `println!("")`), no errors
