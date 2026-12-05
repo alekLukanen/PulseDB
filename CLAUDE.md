@@ -1,7 +1,8 @@
 # PulseDB
 
 Rust (edition 2021) crate `pulse`. It contains a tonic/gRPC "PulseDB" database worker (binary `main`)
-and a `pulse_worker` client worker that connects to it via the `ConnectWorker` RPC.
+and a `pulse_worker` client worker that connects to it over the `PulseWorker.WorkerSession`
+bidirectional control stream (registration, heartbeats, `StartTask`/`StopTask`, task status).
 
 The agreed v1 design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); follow it for v1 work.
 
@@ -9,9 +10,12 @@ The agreed v1 design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); follow 
 
 - `src/lib.rs` - library root
 - `src/bin/main.rs` - db worker binary (`main`)
-- `src/pulse_db/` - db worker, the gRPC server (`rpc/v1`) and the catalog (`catalog`, persisted to
-  `<data_dir>/catalog.json`)
-- `src/pulse_worker/` - client worker
+- `src/pulse_db/` - db worker, the gRPC server (`rpc/v1`, with proto conversions in `convert.rs`) and the
+  catalog (`catalog`, persisted to `<data_dir>/catalog.json`)
+- `src/pulse_db/scheduler/` - worker registry: connected workers, their functions, liveness, and
+  the API to send `StartTask`/`StopTask` and observe task status
+- `src/pulse_worker/` - client worker (`worker/session.rs` runs one `WorkerSession`)
+- `tests/` - end-to-end tests with an in-process node and workers (harness in `tests/common/`)
 - `src/pkg/` - tokio helpers, Arrow IPC helpers (`arrow_ipc`), shared test utilities (`test_utils`)
 - `proto/v1/pulse.proto` - gRPC service definition
 - `build.rs` - proto codegen
@@ -31,7 +35,7 @@ Stable Rust toolchain (verified with 1.92; no `rust-toolchain` file) and `protoc
 ## Commands
 
 - `cargo build` - also regenerates the proto code
-- `cargo test` - runs unit tests (live in sibling `test_<module>.rs` files)
+- `cargo test` - runs unit tests (live in sibling `test_<module>.rs` files) and the end-to-end tests in `tests/`
 - `cargo fmt` / `cargo fmt --check` - `--check` currently fails only on the generated `pulse.rs`
   (prost output is not rustfmt-clean; the next build rewrites it). Do not commit formatting changes to it.
 - `cargo clippy --all-targets` - builds with a few existing warnings (`len_zero`, `println!("")`), no errors
@@ -46,9 +50,11 @@ cargo run --example pulse_worker -- --config-file examples/config/pulse_worker_c
 ```
 
 The db worker listens on `0.0.0.0:7001`; the client connects to `http://127.0.0.1:7001`. Config is JSON
-with `log_level` (`DEBUG|INFO|WARN|ERROR`) and `server_address`, plus `data_dir` for the db worker
-and `name` for the client.
-Stop either with Ctrl-C.
+with `log_level` (`DEBUG|INFO|WARN|ERROR`) and `server_address`. The db worker also takes `data_dir`,
+`heartbeat_interval_ms` (default 5000) and `heartbeat_missed_limit` (default 3); the client takes
+`name`, `max_tasks` (default 8) and `task_stop_grace_ms` (default 10000).
+Stop either with Ctrl-C. If the session drops, the client stops its tasks and reconnects with
+exponential backoff (1s doubling, capped at 30s); a rejected registration ends `Worker::run` with an error.
 
 ## Conventions
 

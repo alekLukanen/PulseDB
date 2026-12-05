@@ -2,22 +2,124 @@ syntax = "proto3";
 package pulse;
 
 // -----------------------------------------
+// Shared types
 
-message ConnectWorkerRequest {
+enum ArgType {
+  ARG_TYPE_UNSPECIFIED = 0;
+  ARG_TYPE_INT64 = 1;
+  ARG_TYPE_FLOAT64 = 2;
+  ARG_TYPE_UTF8 = 3;
+  ARG_TYPE_BOOL = 4;
+  // Microseconds since the Unix epoch, UTC.
+  ARG_TYPE_TIMESTAMP = 5;
+  ARG_TYPE_INTERVAL = 6;
+}
+
+message IntervalValue {
+  int32 months = 1;
+  int32 days = 2;
+  int64 nanoseconds = 3;
+}
+
+message ScalarValue {
+  oneof value {
+    int64 int64_value = 1;
+    double float64_value = 2;
+    string utf8_value = 3;
+    bool bool_value = 4;
+    // Microseconds since the Unix epoch, UTC.
+    int64 timestamp_value = 5;
+    IntervalValue interval_value = 6;
+  }
+}
+
+message FunctionSignature {
   string name = 1;
+  repeated ArgType arg_types = 2;
+  // Arrow IPC stream bytes holding only a schema. Unset means the function has no input.
+  optional bytes input_schema = 3;
+  // Arrow IPC stream bytes holding only a schema. Unset means the function emits nothing.
+  optional bytes output_schema = 4;
 }
 
-message ConnectWorkerResponse {
+enum TaskState {
+  TASK_STATE_UNSPECIFIED = 0;
+  TASK_STATE_RUNNING = 1;
+  TASK_STATE_FINISHED = 2;
+  TASK_STATE_FAILED = 3;
+}
+
+// -----------------------------------------
+// WorkerSession: worker to node
+
+// Always the first message of a session.
+message Register {
+  string name = 1;
+  uint32 max_tasks = 2;
+  repeated FunctionSignature functions = 3;
+}
+
+message Heartbeat {}
+
+message TaskStatus {
   // uuid
-  string id = 1; 
+  string task_id = 1;
+  TaskState state = 2;
+  optional string error = 3;
 }
 
-service PulseConnect {
-  rpc ConnectWorker(ConnectWorkerRequest) returns (ConnectWorkerResponse);
+message WorkerMessage {
+  oneof msg {
+    Register register = 1;
+    Heartbeat heartbeat = 2;
+    TaskStatus task_status = 3;
+  }
+}
+
+// -----------------------------------------
+// WorkerSession: node to worker
+
+message Registered {
+  // uuid
+  string worker_id = 1;
+  // How often the worker must send a Heartbeat.
+  uint64 heartbeat_interval_ms = 2;
+}
+
+// The node closes the stream after sending this.
+message RegisterRejected {
+  string reason = 1;
+}
+
+message StartTask {
+  // uuid
+  string task_id = 1;
+  string deployment = 2;
+  string function = 3;
+  repeated ScalarValue args = 4;
+}
+
+message StopTask {
+  // uuid
+  string task_id = 1;
+}
+
+message DbMessage {
+  oneof msg {
+    Registered registered = 1;
+    RegisterRejected register_rejected = 2;
+    StartTask start_task = 3;
+    StopTask stop_task = 4;
+  }
+}
+
+service PulseWorker {
+  // Long-lived control stream, one per connected worker.
+  rpc WorkerSession(stream WorkerMessage) returns (stream DbMessage);
 }
 
 // -----------------------------------------
 
 // service PulseClient {
-  
+
 // }

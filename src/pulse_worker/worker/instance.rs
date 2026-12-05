@@ -1,14 +1,20 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::pkg::tokio_helpers;
-use crate::pulse_db::rpc::v1::proto::pulse::pulse_connect_client::PulseConnectClient;
-use crate::pulse_db::rpc::v1::proto::pulse::ConnectWorkerRequest;
+use crate::pulse_db::rpc::v1::convert::ConvertError;
 use crate::pulse_worker::function::TaskFunction;
 use crate::pulse_worker::worker::config::WorkerConfig;
 use crate::pulse_worker::worker::registry::{FunctionRegistry, RegistryError};
+use crate::pulse_worker::worker::session::{run_session, SessionEnd};
+
+/// First reconnect delay after a session drops.
+pub const RECONNECT_BACKOFF_BASE: Duration = Duration::from_secs(1);
+/// Cap of the doubling reconnect delay.
+pub const RECONNECT_BACKOFF_MAX: Duration = Duration::from_secs(30);
 
 #[derive(Debug, thiserror::Error)]
 pub enum WorkerError {
@@ -16,12 +22,16 @@ pub enum WorkerError {
     TransportError(#[from] tonic::transport::Error),
     #[error("rpc request failed: {0}")]
     StatusError(#[from] tonic::Status),
+    #[error("conversion error: {0}")]
+    Convert(#[from] ConvertError),
+    #[error("registration rejected by the node: {0}")]
+    RegistrationRejected(String),
+    #[error("protocol error: {0}")]
+    Protocol(String),
 }
 
 pub struct Worker {
     config: WorkerConfig,
-
-    id: uuid::Uuid,
 
     registry: FunctionRegistry,
 }
@@ -30,7 +40,6 @@ impl Worker {
     pub fn new(config: WorkerConfig) -> Self {
         Self {
             config,
-            id: uuid::Uuid::new_v4(),
             registry: FunctionRegistry::new(),
         }
     }
@@ -46,35 +55,35 @@ impl Worker {
         &self.registry
     }
 
-    pub fn id_name(&self) -> String {
-        format!("{}-{}", self.config.name, self.id.to_string())
-    }
-
+    /// Runs the worker until `ct` is cancelled (or ctrl-c). Opens a `WorkerSession` with the
+    /// node, registers, and runs the tasks the node starts. When the session drops, all tasks
+    /// are stopped and the worker reconnects with exponential backoff, registering as a new
+    /// worker. Returns an error if the node rejects the registration.
     pub async fn run(&self, ct: CancellationToken) -> Result<(), WorkerError> {
         tokio_helpers::cancel_on_ctrl_c(ct.clone());
 
-        info!("attempting to connect to {}", self.config.server_address);
+        let mut backoff = RECONNECT_BACKOFF_BASE;
+        loop {
+            match run_session(&self.config, &self.registry, &ct).await {
+                Ok(SessionEnd::Shutdown) => return Ok(()),
+                Ok(SessionEnd::Dropped { registered }) => {
+                    if registered {
+                        backoff = RECONNECT_BACKOFF_BASE;
+                    }
+                }
+                Err(err @ WorkerError::RegistrationRejected(_)) => return Err(err),
+                Err(err) => warn!("session error: {}", err),
+            }
 
-        // server_address must include the scheme, e.g. "http://127.0.0.1:7001"
-        let mut pulse_client = PulseConnectClient::connect(self.config.server_address.clone())
-            .await?
-            .max_decoding_message_size(5 * 1024 * 1024)
-            .max_encoding_message_size(5 * 1024 * 1024);
-
-        let connect_resp = pulse_client
-            .connect_worker(tonic::Request::new(ConnectWorkerRequest {
-                name: self.id_name(),
-            }))
-            .await?
-            .into_inner();
-
-        info!(
-            "connected to {} with pulse worker id: {}",
-            self.config.server_address, connect_resp.id
-        );
-
-        ct.cancelled().await;
-
-        Ok(())
+            if ct.is_cancelled() {
+                return Ok(());
+            }
+            info!("reconnecting in {} ms", backoff.as_millis());
+            tokio::select! {
+                _ = ct.cancelled() => return Ok(()),
+                _ = tokio::time::sleep(backoff) => {}
+            }
+            backoff = (backoff * 2).min(RECONNECT_BACKOFF_MAX);
+        }
     }
 }

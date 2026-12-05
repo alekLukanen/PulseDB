@@ -37,6 +37,7 @@ prost = "0.14.4"
 prost-types = "0.14.4"
 tonic = { version = "0.14.9", features = ["transport", "router"] }
 tonic-prost = "0.14.9"
+tokio-stream = "0.1.19"
 
 [build-dependencies]
 tonic-prost-build = "0.14.9"
