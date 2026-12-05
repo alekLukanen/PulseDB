@@ -43,6 +43,8 @@ fn config() -> WorkerConfig {
         log_level: LogLevel::INFO,
         server_address: "http://127.0.0.1:7001".to_string(),
         name: "test".to_string(),
+        max_tasks: 8,
+        task_stop_grace_ms: 10000,
     }
 }
 

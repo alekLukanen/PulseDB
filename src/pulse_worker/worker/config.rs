@@ -37,6 +37,8 @@ pub enum WorkerConfigError {
     Serde(#[from] serde_json::Error),
     #[error("Name is empty")]
     NameIsEmpty,
+    #[error("max_tasks must be greater than zero")]
+    MaxTasksIsZero,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,6 +55,21 @@ pub struct WorkerConfig {
     pub server_address: String,
 
     pub name: String,
+
+    /// Maximum concurrent tasks.
+    #[serde(default = "default_max_tasks")]
+    pub max_tasks: u32,
+    /// How long to wait after cancelling a task before aborting it.
+    #[serde(default = "default_task_stop_grace_ms")]
+    pub task_stop_grace_ms: u64,
+}
+
+pub fn default_max_tasks() -> u32 {
+    8
+}
+
+pub fn default_task_stop_grace_ms() -> u64 {
+    10000
 }
 
 impl WorkerConfig {
@@ -70,8 +87,15 @@ impl WorkerConfig {
         if self.name.len() == 0 {
             return Err(WorkerConfigError::NameIsEmpty);
         }
+        if self.max_tasks == 0 {
+            return Err(WorkerConfigError::MaxTasksIsZero);
+        }
 
         Ok(())
+    }
+
+    pub fn task_stop_grace(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.task_stop_grace_ms)
     }
 
     pub fn log_level(&self) -> tracing::Level {

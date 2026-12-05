@@ -37,6 +37,10 @@ pub enum WorkerConfigError {
     Serde(#[from] serde_json::Error),
     #[error("data_dir must be non-empty")]
     DataDirIsEmpty,
+    #[error("heartbeat_interval_ms must be greater than zero")]
+    HeartbeatIntervalIsZero,
+    #[error("heartbeat_missed_limit must be greater than zero")]
+    HeartbeatMissedLimitIsZero,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,6 +57,21 @@ pub struct WorkerConfig {
     pub server_address: String,
     /// Directory holding the catalog manifest and table files.
     pub data_dir: String,
+
+    /// Expected worker heartbeat interval.
+    #[serde(default = "default_heartbeat_interval_ms")]
+    pub heartbeat_interval_ms: u64,
+    /// Missed heartbeats before a worker is lost.
+    #[serde(default = "default_heartbeat_missed_limit")]
+    pub heartbeat_missed_limit: u32,
+}
+
+fn default_heartbeat_interval_ms() -> u64 {
+    5000
+}
+
+fn default_heartbeat_missed_limit() -> u32 {
+    3
 }
 
 impl WorkerConfig {
@@ -70,7 +89,17 @@ impl WorkerConfig {
         if self.data_dir.is_empty() {
             return Err(WorkerConfigError::DataDirIsEmpty);
         }
+        if self.heartbeat_interval_ms == 0 {
+            return Err(WorkerConfigError::HeartbeatIntervalIsZero);
+        }
+        if self.heartbeat_missed_limit == 0 {
+            return Err(WorkerConfigError::HeartbeatMissedLimitIsZero);
+        }
         Ok(())
+    }
+
+    pub fn heartbeat_interval(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.heartbeat_interval_ms)
     }
 
     pub fn log_level(&self) -> tracing::Level {

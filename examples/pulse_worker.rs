@@ -8,7 +8,9 @@
 //! ```
 //!
 //! The config's `server_address` is the PulseDB worker's rpc address.
-//! The worker registers an example `counter` generator function.
+//! The worker registers an example `counter` generator function, opens a `WorkerSession`
+//! control stream, registers with the node and sends heartbeats. It runs a task whenever the
+//! node sends `StartTask`, and reconnects with backoff if the session drops.
 //! Press ctrl-c to shut the worker down.
 
 use std::error::Error;
