@@ -64,7 +64,11 @@ The agreed v1 design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); follow 
   `DeploymentDropHook` that stops and removes a dropped deployment's queries; `drop table`
   (`stop_queries_of` the table, then `TableStorage::drop_table`) and `drop query`
   (`drop_query`) stop queries generically by the endpoints recorded in the catalog, waiting
-  for their tasks to end
+  for their tasks to end; `read_files.rs` has the
+  `read_files('<path or glob>')` table function (`.parquet`, `.json` arrays, `.jsonl`/`.ndjson`
+  by extension; relative paths against the working directory, overridable with
+  `SqlEngine::with_read_files_base_dir`; per-file schemas merged, null/int64->float64 widening,
+  other type differences are errors; files read one at a time)
 - `src/pulse_db/rpc/v1/server/` - `worker.rs` serves `PulseWorker`, `client.rs` serves
   `PulseClient.ExecuteSql` (streams schema/batch Arrow IPC bytes, status and error messages)
 - `src/pulse_client/` - async client library (`connect(addr)`, `execute(sql)` returning a result stream)

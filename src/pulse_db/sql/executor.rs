@@ -28,6 +28,7 @@ use crate::pulse_db::sql::parser::{parse_statement, split_statements, ParseError
 use crate::pulse_db::sql::planner::{
     plan_select, select_source, PlanError, SourceRef, SourceRegistry,
 };
+use crate::pulse_db::sql::read_files::{ReadFiles, READ_FILES};
 use crate::pulse_db::sql::streaming::{QueryState, StreamingQueries};
 use crate::pulse_db::sql::table_source::TableSources;
 use crate::pulse_db::storage::{StorageError, TableStorage};
@@ -84,15 +85,17 @@ pub struct SqlEngine {
 
 impl SqlEngine {
     /// An engine whose `drop deploy` hook stops the streaming queries that depend on the
-    /// dropped deployment. `select` queries can read tables in `storage` (snapshots) and
-    /// `deploy.<name>` (live tails); `create table ... as` writes to tables in `storage`. The
+    /// dropped deployment. `select` queries can read tables in `storage` (snapshots),
+    /// `deploy.<name>` (live tails) and files on the node (`read_files(...)`, relative paths
+    /// against the working directory); `create table ... as` writes to tables in `storage`. The
     /// catalog is the storage's catalog. Streaming queries run until the engine's shutdown
     /// token (see [`SqlEngine::with_shutdown`]) is cancelled.
     pub fn new(scheduler: TaskScheduler, storage: Arc<TableStorage>) -> Self {
         let catalog = storage.catalog().clone();
         let sources = SourceRegistry::new()
             .with_tables(Arc::new(TableSources::new(storage.clone())))
-            .with_deployments(Arc::new(DeploymentSources::new(scheduler.clone())));
+            .with_deployments(Arc::new(DeploymentSources::new(scheduler.clone())))
+            .with_table_function(READ_FILES, Arc::new(ReadFiles::new()));
         let blocking = DeploymentSources::with_mode(scheduler.clone(), SubscriberMode::Blocking);
         let streaming_sources = SourceRegistry::new()
             .with_table_function("batch", Arc::new(BatchSources::new(Arc::new(blocking))));
@@ -122,6 +125,15 @@ impl SqlEngine {
     /// The streaming queries started by this engine.
     pub fn streaming_queries(&self) -> &StreamingQueries {
         &self.queries
+    }
+
+    /// Resolves relative `read_files(...)` paths against `dir` instead of the working
+    /// directory.
+    pub fn with_read_files_base_dir(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
+        self.sources = self
+            .sources
+            .with_table_function(READ_FILES, Arc::new(ReadFiles::with_base_dir(dir)));
+        self
     }
 
     /// Replaces the clock `now()` is read from (the system clock by default).
@@ -232,7 +244,8 @@ impl SqlEngine {
     }
 
     /// `select ... from <source> [where ...] [limit n]`. For a table this is a snapshot of the
-    /// commits it has when the query starts, with `now()` fixed for the query. For
+    /// commits it has when the query starts, with `now()` fixed for the query; `read_files(...)`
+    /// also has `now()` fixed. For
     /// `deploy.<name>` this is a live
     /// tail: it streams rows until the limit is reached, `ct` is cancelled or the deployment is
     /// dropped, with `now()` evaluated once per incoming batch. If batches were dropped because
@@ -253,6 +266,7 @@ impl SqlEngine {
         // `query_start_ts()` is fixed when the query starts.
         let mut pipeline = match planned.source_ref() {
             SourceRef::Table { .. } => planned,
+            SourceRef::TableFunction { name, .. } if name == READ_FILES => planned,
             _ => {
                 // `query_start_ts()` stays the time the query started.
                 let clock = self.clock.clone();
