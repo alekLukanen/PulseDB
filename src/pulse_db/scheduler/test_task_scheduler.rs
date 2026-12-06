@@ -9,6 +9,7 @@ use super::task_scheduler::*;
 use crate::pkg::test_utils::TestContext;
 use crate::pulse_db::catalog::{self, Catalog, TaskState};
 use crate::pulse_db::exchange::{ExchangeRegistry, DEFAULT_SUBSCRIBER_BUFFER_BATCHES};
+use crate::pulse_db::input::InputError;
 use crate::pulse_db::rpc::v1::convert::TaskState as Reported;
 use crate::pulse_db::rpc::v1::proto::pulse::{db_message, DbMessage};
 use crate::pulse_worker::function::{ArgType, FunctionSignature, ScalarValue};
@@ -117,6 +118,7 @@ fn backoff_doubles_and_caps() {
     let config = SchedulerConfig {
         restart_backoff_base: Duration::from_millis(1000),
         restart_backoff_max: Duration::from_millis(60000),
+        ..SchedulerConfig::default()
     };
     let delays: Vec<_> = (0..8).map(|n| config.backoff(n).as_millis()).collect();
     assert_eq!(
@@ -249,6 +251,7 @@ async fn failed_task_restarts_with_backoff_and_finished_is_final() {
     let f = Fixture::new(SchedulerConfig {
         restart_backoff_base: Duration::from_millis(50),
         restart_backoff_max: Duration::from_millis(400),
+        ..SchedulerConfig::default()
     });
     let mut events = f.scheduler.subscribe();
     let (w, mut rx) = f.worker(1, vec![sig("f", vec![])]);
@@ -300,6 +303,7 @@ async fn lost_worker_tasks_are_rescheduled_immediately() {
     let f = Fixture::new(SchedulerConfig {
         restart_backoff_base: Duration::from_secs(60),
         restart_backoff_max: Duration::from_secs(60),
+        ..SchedulerConfig::default()
     });
     let mut events = f.scheduler.subscribe();
     let (a, mut rx_a) = f.worker(4, vec![sig("f", vec![])]);
@@ -384,4 +388,73 @@ async fn drop_stops_tasks_and_forgets_unused_signature() {
     assert!(f.registry.remove(b));
     assert!(f.catalog.function("f").unwrap().is_none());
     f.worker(4, vec![sig("f", vec![ArgType::Utf8])]);
+}
+
+fn input_sig(name: &str) -> FunctionSignature {
+    FunctionSignature {
+        name: name.to_string(),
+        arg_types: vec![],
+        output_schema: None,
+        input_schema: Some(crate::pkg::test_utils::test_schema()),
+    }
+}
+
+#[tokio::test]
+async fn running_tasks_get_input_queues_until_they_stop() {
+    let f = Fixture::new(SchedulerConfig::default());
+    let (w, mut rx) = f.worker(4, vec![input_sig("f"), sig("g", vec![])]);
+    f.scheduler
+        .create_deployment("d", "f", vec![vec![]; 2])
+        .unwrap();
+    f.scheduler
+        .create_deployment("e", "g", vec![vec![]])
+        .unwrap();
+    let mut started = vec![next_start(&mut rx).await, next_start(&mut rx).await];
+    started.push(next_start(&mut rx).await);
+
+    let input = f.scheduler.deployment_input("d").unwrap();
+    f.wait_for(|_| input.running_tasks() == 2).await;
+    assert!(matches!(
+        f.scheduler.deployment_input("e"),
+        Err(SchedulerError::NoInputSchema(_))
+    ));
+    assert!(matches!(
+        f.scheduler.deployment_input("missing"),
+        Err(SchedulerError::DeploymentNotFound(_))
+    ));
+
+    // Inserted batches reach the tasks' queues round-robin.
+    let ids = input.task_ids();
+    let mut receivers: Vec<_> = ids
+        .iter()
+        .map(|id| f.scheduler.task_input(w, *id).unwrap().receiver)
+        .collect();
+    assert!(matches!(
+        f.scheduler.task_input(w, ids[0]),
+        Err(SchedulerError::Input(InputError::AlreadySubscribed(_)))
+    ));
+    assert!(matches!(
+        f.scheduler.task_input(uuid::Uuid::new_v4(), ids[0]),
+        Err(SchedulerError::TaskNotRunning { .. })
+    ));
+    let batch = crate::pkg::test_utils::test_batch();
+    input.send(batch.clone()).await.unwrap();
+    input.send(batch.clone()).await.unwrap();
+    assert!(receivers[0].try_recv().is_ok());
+    assert!(receivers[1].try_recv().is_ok());
+
+    // A task that stops loses its queue and its subscription ends.
+    f.registry
+        .report_task_status(w, ids[0], Reported::Finished, None);
+    f.wait_for(|_| input.running_tasks() == 1).await;
+    assert!(receivers[0].recv().await.is_none());
+
+    // Dropping the deployment closes the router.
+    f.scheduler.drop_deployment("d").unwrap();
+    assert!(input.is_closed());
+    assert!(receivers[1].recv().await.is_none());
+    assert!(matches!(
+        input.send(batch).await,
+        Err(InputError::Closed(_))
+    ));
 }

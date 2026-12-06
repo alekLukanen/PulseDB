@@ -68,6 +68,7 @@ impl Worker {
             SchedulerConfig {
                 restart_backoff_base: config.restart_backoff_base(),
                 restart_backoff_max: config.restart_backoff_max(),
+                task_input_buffer_batches: config.task_input_buffer_batches,
             },
         );
         Ok(Self {

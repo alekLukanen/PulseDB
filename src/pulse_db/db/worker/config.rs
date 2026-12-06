@@ -47,6 +47,8 @@ pub enum WorkerConfigError {
     RestartBackoffBaseIsZero,
     #[error("restart_backoff_max_ms must be at least restart_backoff_base_ms")]
     RestartBackoffMaxBelowBase,
+    #[error("task_input_buffer_batches must be greater than zero")]
+    TaskInputBufferIsZero,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -80,6 +82,9 @@ pub struct WorkerConfig {
     /// Cap on the restart delay. A task that runs this long resets its backoff.
     #[serde(default = "default_restart_backoff_max_ms")]
     pub restart_backoff_max_ms: u64,
+    /// Per-task input queue size, in batches.
+    #[serde(default = "default_task_input_buffer_batches")]
+    pub task_input_buffer_batches: usize,
 }
 
 fn default_heartbeat_interval_ms() -> u64 {
@@ -100,6 +105,10 @@ fn default_restart_backoff_base_ms() -> u64 {
 
 fn default_restart_backoff_max_ms() -> u64 {
     60000
+}
+
+fn default_task_input_buffer_batches() -> usize {
+    crate::pulse_db::input::DEFAULT_TASK_INPUT_BUFFER_BATCHES
 }
 
 impl WorkerConfig {
@@ -131,6 +140,9 @@ impl WorkerConfig {
         }
         if self.restart_backoff_max_ms < self.restart_backoff_base_ms {
             return Err(WorkerConfigError::RestartBackoffMaxBelowBase);
+        }
+        if self.task_input_buffer_batches == 0 {
+            return Err(WorkerConfigError::TaskInputBufferIsZero);
         }
         Ok(())
     }

@@ -1,11 +1,17 @@
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
+use arrow::record_batch::RecordBatch;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
+use tokio_stream::Stream;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use crate::pkg::arrow_ipc::decode_batch;
+use crate::pkg::arrow_ipc::{decode_batch, encode_batch};
+use crate::pulse_db::input::InputError;
 use crate::pulse_db::rpc::v1::convert::{parse_uuid, signature_from_proto, task_state_from_proto};
 use crate::pulse_db::rpc::v1::proto::pulse::{
     self as proto, db_message, pulse_worker_server, worker_message,
@@ -13,8 +19,8 @@ use crate::pulse_db::rpc::v1::proto::pulse::{
 use crate::pulse_db::scheduler::registry::{SessionSender, WorkerRegistry};
 use crate::pulse_db::scheduler::task_scheduler::{SchedulerError, TaskOutput, TaskScheduler};
 
-/// Serves `PulseWorker`: one `WorkerSession` control stream per connected worker and one
-/// `PublishBatches` stream per running task.
+/// Serves `PulseWorker`: one `WorkerSession` control stream per connected worker, and one
+/// `PublishBatches` and one `SubscribeInput` stream per running task.
 pub struct PulseWorkerService {
     registry: WorkerRegistry,
     scheduler: TaskScheduler,
@@ -24,7 +30,7 @@ pub struct PulseWorkerService {
 }
 
 impl PulseWorkerService {
-    /// Sessions and publish streams end when `shutdown` is cancelled.
+    /// Sessions, publish and input streams end when `shutdown` is cancelled.
     pub fn new(
         registry: WorkerRegistry,
         scheduler: TaskScheduler,
@@ -56,6 +62,7 @@ type SessionStream = UnboundedReceiverStream<Result<proto::DbMessage, tonic::Sta
 #[tonic::async_trait]
 impl pulse_worker_server::PulseWorker for PulseWorkerService {
     type WorkerSessionStream = SessionStream;
+    type SubscribeInputStream = InputStream;
 
     async fn worker_session(
         &self,
@@ -129,6 +136,85 @@ impl pulse_worker_server::PulseWorker for PulseWorkerService {
             }
         }
         Ok(tonic::Response::new(proto::PublishBatchesResponse {}))
+    }
+
+    async fn subscribe_input(
+        &self,
+        request: tonic::Request<proto::SubscribeInputRequest>,
+    ) -> Result<tonic::Response<Self::SubscribeInputStream>, tonic::Status> {
+        let request = request.into_inner();
+        let invalid = |err: crate::pulse_db::rpc::v1::convert::ConvertError| {
+            tonic::Status::invalid_argument(err.to_string())
+        };
+        let task_id = parse_uuid(&request.task_id).map_err(invalid)?;
+        let worker_id = parse_uuid(&request.worker_id).map_err(invalid)?;
+        let input = self
+            .scheduler
+            .task_input(worker_id, task_id)
+            .map_err(|err| match err {
+                SchedulerError::NoInputSchema(_) => {
+                    tonic::Status::invalid_argument(err.to_string())
+                }
+                SchedulerError::Input(InputError::AlreadySubscribed(_)) => {
+                    tonic::Status::already_exists(err.to_string())
+                }
+                _ => tonic::Status::failed_precondition(err.to_string()),
+            })?;
+        debug!(
+            "task {} on worker {} subscribed to the input of {}",
+            task_id, worker_id, input.deployment
+        );
+        let stopped = input.stopped;
+        let shutdown = self.shutdown.clone();
+        let stop = Box::pin(async move {
+            tokio::select! {
+                _ = stopped.cancelled() => {}
+                _ = shutdown.cancelled() => {}
+            }
+        });
+        Ok(tonic::Response::new(InputStream {
+            receiver: Some(input.receiver),
+            stop,
+        }))
+    }
+}
+
+/// A task's `SubscribeInput` response stream. It takes the next batch from the task's input
+/// queue only when polled, so a task that stops reading fills its queue (backpressure). It
+/// ends, dropping the queue's receiver, once the task stops, its queue is removed or the node
+/// shuts down.
+pub struct InputStream {
+    /// `None` once the stream ended.
+    receiver: Option<mpsc::Receiver<RecordBatch>>,
+    stop: Pin<Box<dyn Future<Output = ()> + Send>>,
+}
+
+impl Stream for InputStream {
+    type Item = Result<proto::InputBatch, tonic::Status>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.receiver.is_none() {
+            return Poll::Ready(None);
+        }
+        if self.stop.as_mut().poll(cx).is_ready() {
+            self.receiver = None;
+            return Poll::Ready(None);
+        }
+        let Some(receiver) = self.receiver.as_mut() else {
+            return Poll::Ready(None);
+        };
+        match receiver.poll_recv(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(None) => {
+                self.receiver = None;
+                Poll::Ready(None)
+            }
+            Poll::Ready(Some(batch)) => Poll::Ready(Some(
+                encode_batch(&batch)
+                    .map(|batch| proto::InputBatch { batch })
+                    .map_err(|err| tonic::Status::internal(format!("cannot encode batch: {err}"))),
+            )),
+        }
     }
 }
 

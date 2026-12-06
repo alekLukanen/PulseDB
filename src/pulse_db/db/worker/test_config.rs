@@ -9,6 +9,23 @@ fn example_config_has_data_dir() {
     let config = WorkerConfig::from_file(path.to_string()).unwrap();
     assert_eq!(config.data_dir, "data");
     assert_eq!(config.exchange_subscriber_buffer_batches, 16);
+    assert_eq!(config.task_input_buffer_batches, 16);
+}
+
+#[test]
+fn task_input_buffer_defaults_to_16_and_rejects_zero() {
+    let mut config: WorkerConfig = serde_json::from_str(
+        r#"{"log_level": "INFO", "server_address": "0.0.0.0:7001", "data_dir": "data"}"#,
+    )
+    .unwrap();
+    assert_eq!(config.task_input_buffer_batches, 16);
+    config.validate().unwrap();
+
+    config.task_input_buffer_batches = 0;
+    assert!(matches!(
+        config.validate(),
+        Err(WorkerConfigError::TaskInputBufferIsZero)
+    ));
 }
 
 #[test]

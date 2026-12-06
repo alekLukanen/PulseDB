@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 use tonic::transport::Channel;
 use tracing::{debug, info, warn};
 
-use crate::pkg::arrow_ipc::encode_batch;
+use crate::pkg::arrow_ipc::{decode_batch, encode_batch};
 use crate::pulse_db::rpc::v1::convert::{
     scalars_from_proto, signature_to_proto, task_state_to_proto, TaskState,
 };
@@ -136,7 +136,7 @@ pub(crate) async fn run_session(
 struct Session<'a> {
     config: &'a WorkerConfig,
     registry: &'a FunctionRegistry,
-    /// Opens the tasks' `PublishBatches` streams.
+    /// Opens the tasks' `PublishBatches` and `SubscribeInput` streams.
     client: PulseWorkerClient<Channel>,
     /// Id the node assigned in `Registered`.
     worker_id: String,
@@ -261,9 +261,15 @@ impl Session<'_> {
             worker_id: self.worker_id.clone(),
             task_id: task_id.clone(),
         };
+        let input = InputReceiver {
+            client: self.client.clone(),
+            worker_id: self.worker_id.clone(),
+            task_id: task_id.clone(),
+        };
         let handle = tokio::spawn(supervise(
             task_id.clone(),
             publisher,
+            input,
             function,
             ctx,
             channels,
@@ -388,6 +394,79 @@ fn publish_ended(
     }
 }
 
+/// Feeds a task's `recv_input` from its `SubscribeInput` stream.
+struct InputReceiver {
+    client: PulseWorkerClient<Channel>,
+    worker_id: String,
+    task_id: String,
+}
+
+impl InputReceiver {
+    /// Subscribes to the task's input and forwards each batch to `input_tx`, waiting while the
+    /// task's input channel is full so the node's queue fills up behind it. Returns, dropping
+    /// `input_tx` so `recv_input` returns `None`, when `ct` is cancelled, the node ends the
+    /// stream or the task's context is dropped.
+    async fn run(self, input_tx: mpsc::Sender<RecordBatch>, ct: CancellationToken) {
+        let InputReceiver {
+            mut client,
+            worker_id,
+            task_id,
+        } = self;
+        let request = proto::SubscribeInputRequest {
+            task_id: task_id.clone(),
+            worker_id,
+        };
+        let mut stream = tokio::select! {
+            _ = ct.cancelled() => return,
+            response = client.subscribe_input(request) => match response {
+                Ok(response) => response.into_inner(),
+                Err(status) => {
+                    warn!("task {} cannot subscribe to its input: {}", task_id, status);
+                    return;
+                }
+            },
+        };
+        loop {
+            let msg = tokio::select! {
+                _ = ct.cancelled() => return,
+                msg = stream.message() => msg,
+            };
+            let msg = match msg {
+                Ok(Some(msg)) => msg,
+                Ok(None) => {
+                    debug!("task {} input stream closed", task_id);
+                    return;
+                }
+                Err(status) => {
+                    warn!(
+                        "task {} input stream ended by the node: {}",
+                        task_id, status
+                    );
+                    return;
+                }
+            };
+            if msg.batch.is_empty() {
+                continue;
+            }
+            let batch = match decode_batch(&msg.batch) {
+                Ok(batch) => batch,
+                Err(err) => {
+                    warn!("task {} received an invalid input batch: {}", task_id, err);
+                    continue;
+                }
+            };
+            tokio::select! {
+                _ = ct.cancelled() => return,
+                sent = input_tx.send(batch) => {
+                    if sent.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Runs one task in its own tokio task and reports how it ended. Once `ct` is cancelled the
 /// task has `grace` to return before it is aborted. A task that returns on its own reports its
 /// end only after its emitted batches reached the node. A task stopped because its session
@@ -397,6 +476,7 @@ fn publish_ended(
 async fn supervise(
     task_id: String,
     publisher: Publisher,
+    input: InputReceiver,
     function: Arc<dyn TaskFunction>,
     ctx: TaskContext,
     channels: TaskChannels,
@@ -409,19 +489,20 @@ async fn supervise(
 ) {
     let TaskChannels {
         output_rx,
-        mut input_tx,
+        input_tx,
     } = channels;
 
     let run_ct = ct.clone();
     let mut handle = tokio::spawn(async move { function.run(ctx, args, run_ct).await });
 
     let mut publishing = tokio::spawn(publisher.run(output_rx));
+    // Only functions with an input schema subscribe to their input. The receiver returns once
+    // `ct` is cancelled, which closes the input so `recv_input` returns `None`.
+    let receiving = input_tx.map(|tx| tokio::spawn(input.run(tx, ct.clone())));
 
     let result = tokio::select! {
         result = &mut handle => Some(result),
         _ = ct.cancelled() => {
-            // Closing the input makes `recv_input` return `None`.
-            input_tx.take();
             match tokio::time::timeout(grace, &mut handle).await {
                 Ok(result) => Some(result),
                 Err(_) => {
@@ -431,7 +512,9 @@ async fn supervise(
             }
         }
     };
-    drop(input_tx);
+    if let Some(receiving) = receiving {
+        receiving.abort();
+    }
 
     // Batches emitted before the task returned on its own still go to the node; a stopped
     // task's are dropped.
