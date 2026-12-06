@@ -10,6 +10,7 @@ use crate::{
     pulse_db::{
         catalog::{Catalog, CatalogError},
         db::worker::config::WorkerConfig,
+        exchange::ExchangeRegistry,
         rpc::v1::{
             proto::pulse::pulse_worker_server::PulseWorkerServer,
             server::worker::PulseWorkerService,
@@ -43,9 +44,13 @@ impl Worker {
     pub fn new(config: WorkerConfig) -> Result<Self, WorkerError> {
         let catalog = Arc::new(Catalog::load(&config.data_dir)?);
         let registry = WorkerRegistry::with_catalog(catalog.clone());
+        let exchanges = Arc::new(ExchangeRegistry::new(
+            config.exchange_subscriber_buffer_batches,
+        ));
         let scheduler = TaskScheduler::new(
             registry.clone(),
             catalog.clone(),
+            exchanges,
             SchedulerConfig {
                 restart_backoff_base: config.restart_backoff_base(),
                 restart_backoff_max: config.restart_backoff_max(),
@@ -80,6 +85,7 @@ impl Worker {
 
         let pulse_worker = PulseWorkerServer::new(PulseWorkerService::new(
             self.registry.clone(),
+            self.scheduler.clone(),
             self.config.heartbeat_interval(),
             self.config.heartbeat_missed_limit,
             ct.clone(),

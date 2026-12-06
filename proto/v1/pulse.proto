@@ -113,9 +113,28 @@ message DbMessage {
   }
 }
 
+// -----------------------------------------
+// PublishBatches: a running task's output
+
+message PublishBatchesRequest {
+  // uuid of the task. Required in the first message, ignored after it.
+  string task_id = 1;
+  // uuid the worker got in Registered. Required in the first message, ignored after it.
+  string worker_id = 2;
+  // Arrow IPC stream bytes holding one record batch with the function's output schema.
+  // Empty means the message carries no batch.
+  bytes batch = 3;
+}
+
+message PublishBatchesResponse {}
+
 service PulseWorker {
   // Long-lived control stream, one per connected worker.
   rpc WorkerSession(stream WorkerMessage) returns (stream DbMessage);
+  // One call per running task: its output batches go into the deployment's exchange. The node
+  // reads the next message only after the previous batch is published, so a slow exchange
+  // slows the task. The node ends the call when the task stops or its deployment is dropped.
+  rpc PublishBatches(stream PublishBatchesRequest) returns (PublishBatchesResponse);
 }
 
 // -----------------------------------------

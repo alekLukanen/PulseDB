@@ -8,6 +8,7 @@ use super::registry::*;
 use super::task_scheduler::*;
 use crate::pkg::test_utils::TestContext;
 use crate::pulse_db::catalog::{self, Catalog, TaskState};
+use crate::pulse_db::exchange::{ExchangeRegistry, DEFAULT_SUBSCRIBER_BUFFER_BATCHES};
 use crate::pulse_db::rpc::v1::convert::TaskState as Reported;
 use crate::pulse_db::rpc::v1::proto::pulse::{db_message, DbMessage};
 use crate::pulse_worker::function::{ArgType, FunctionSignature, ScalarValue};
@@ -38,7 +39,12 @@ impl Fixture {
         let ctx = TestContext::new();
         let catalog = Arc::new(Catalog::load(ctx.temp_dir()).unwrap());
         let registry = WorkerRegistry::with_catalog(catalog.clone());
-        let scheduler = TaskScheduler::new(registry.clone(), catalog.clone(), config);
+        let scheduler = TaskScheduler::new(
+            registry.clone(),
+            catalog.clone(),
+            Arc::new(ExchangeRegistry::new(DEFAULT_SUBSCRIBER_BUFFER_BATCHES)),
+            config,
+        );
         let ct = CancellationToken::new();
         let run = scheduler.clone();
         let run_ct = ct.clone();

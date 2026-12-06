@@ -5,30 +5,36 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
+use crate::pkg::arrow_ipc::decode_batch;
 use crate::pulse_db::rpc::v1::convert::{parse_uuid, signature_from_proto, task_state_from_proto};
 use crate::pulse_db::rpc::v1::proto::pulse::{
     self as proto, db_message, pulse_worker_server, worker_message,
 };
 use crate::pulse_db::scheduler::registry::{SessionSender, WorkerRegistry};
+use crate::pulse_db::scheduler::task_scheduler::{SchedulerError, TaskOutput, TaskScheduler};
 
-/// Serves `PulseWorker`: one `WorkerSession` control stream per connected worker.
+/// Serves `PulseWorker`: one `WorkerSession` control stream per connected worker and one
+/// `PublishBatches` stream per running task.
 pub struct PulseWorkerService {
     registry: WorkerRegistry,
+    scheduler: TaskScheduler,
     heartbeat_interval: Duration,
     heartbeat_missed_limit: u32,
     shutdown: CancellationToken,
 }
 
 impl PulseWorkerService {
-    /// Sessions end when `shutdown` is cancelled.
+    /// Sessions and publish streams end when `shutdown` is cancelled.
     pub fn new(
         registry: WorkerRegistry,
+        scheduler: TaskScheduler,
         heartbeat_interval: Duration,
         heartbeat_missed_limit: u32,
         shutdown: CancellationToken,
     ) -> Self {
         Self {
             registry,
+            scheduler,
             heartbeat_interval,
             heartbeat_missed_limit,
             shutdown,
@@ -66,6 +72,91 @@ impl pulse_worker_server::PulseWorker for PulseWorkerService {
         tokio::spawn(session.run(inbound, tx));
         Ok(tonic::Response::new(UnboundedReceiverStream::new(rx)))
     }
+
+    async fn publish_batches(
+        &self,
+        request: tonic::Request<tonic::Streaming<proto::PublishBatchesRequest>>,
+    ) -> Result<tonic::Response<proto::PublishBatchesResponse>, tonic::Status> {
+        let mut inbound = request.into_inner();
+        let first = tokio::select! {
+            _ = self.shutdown.cancelled() => return Err(shutting_down()),
+            msg = inbound.message() => msg?,
+        };
+        let Some(first) = first else {
+            return Ok(tonic::Response::new(proto::PublishBatchesResponse {}));
+        };
+        let invalid = |err: crate::pulse_db::rpc::v1::convert::ConvertError| {
+            tonic::Status::invalid_argument(err.to_string())
+        };
+        let task_id = parse_uuid(&first.task_id).map_err(invalid)?;
+        let worker_id = parse_uuid(&first.worker_id).map_err(invalid)?;
+        let output = self
+            .scheduler
+            .task_output(worker_id, task_id)
+            .map_err(|err| match err {
+                SchedulerError::NoOutputSchema(_) => {
+                    tonic::Status::invalid_argument(err.to_string())
+                }
+                _ => tonic::Status::failed_precondition(err.to_string()),
+            })?;
+        debug!(
+            "task {} on worker {} publishes into {}",
+            task_id, worker_id, output.deployment
+        );
+
+        let mut next = Some(first);
+        loop {
+            let msg = match next.take() {
+                Some(msg) => msg,
+                None => tokio::select! {
+                    _ = self.shutdown.cancelled() => return Err(shutting_down()),
+                    _ = output.stopped.cancelled() => return Err(task_stopped(task_id)),
+                    msg = inbound.message() => match msg? {
+                        Some(msg) => msg,
+                        None => break,
+                    },
+                },
+            };
+            if msg.batch.is_empty() {
+                continue;
+            }
+            // Awaiting the publish before reading the next message lets gRPC flow control
+            // slow the task down while the exchange is full.
+            tokio::select! {
+                _ = self.shutdown.cancelled() => return Err(shutting_down()),
+                _ = output.stopped.cancelled() => return Err(task_stopped(task_id)),
+                published = publish(&output, &msg.batch) => published?,
+            }
+        }
+        Ok(tonic::Response::new(proto::PublishBatchesResponse {}))
+    }
+}
+
+fn shutting_down() -> tonic::Status {
+    tonic::Status::unavailable("node is shutting down")
+}
+
+fn task_stopped(task_id: uuid::Uuid) -> tonic::Status {
+    tonic::Status::aborted(format!("task {task_id} is no longer running"))
+}
+
+/// Decodes one batch, checks it against the output schema and publishes it.
+async fn publish(output: &TaskOutput, bytes: &[u8]) -> Result<(), tonic::Status> {
+    let batch = decode_batch(bytes)
+        .map_err(|err| tonic::Status::invalid_argument(format!("invalid batch: {err}")))?;
+    if batch.schema().fields() != output.output_schema.fields() {
+        return Err(tonic::Status::invalid_argument(format!(
+            "batch schema {:?} does not match the output schema {:?} of deployment {}",
+            batch.schema(),
+            output.output_schema,
+            output.deployment
+        )));
+    }
+    output
+        .exchange
+        .publish(batch)
+        .await
+        .map_err(|err| tonic::Status::aborted(format!("deployment {}: {}", output.deployment, err)))
 }
 
 struct Session {
