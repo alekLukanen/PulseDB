@@ -27,7 +27,9 @@ The agreed v1 design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); follow 
   `drop deploy name`, with args parsed by sqlparser), `deploy.rs` (literal arg checking and
   conversion against the function signature, and the `DeploymentDropHook` that `drop deploy`
   calls to stop dependent streaming queries; default `NoDependents`) and `executor.rs`
-  (`SqlEngine`: runs statements in order, stops at the first error)
+  (`SqlEngine`: runs statements in order, stops at the first error); `expr.rs` evaluates sqlparser
+  `Expr`s over a `RecordBatch` with an `EvalContext` (holding `now`), and `projection.rs` has the
+  filter helpers and `Projection` (output schema with aliases)
 - `src/pulse_db/rpc/v1/server/` - `worker.rs` serves `PulseWorker`, `client.rs` serves
   `PulseClient.ExecuteSql` (streams schema/batch Arrow IPC bytes, status and error messages)
 - `src/pulse_client/` - async client library (`connect(addr)`, `execute(sql)` returning a result stream)
