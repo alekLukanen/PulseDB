@@ -55,6 +55,10 @@ pub enum Statement {
     },
     /// `drop deploy <name>`
     DropDeploy { name: String },
+    /// `drop table <name>`
+    DropTable { name: String },
+    /// `drop query <id>` (an id shown by `show queries`)
+    DropQuery { id: String },
     /// `select ...`, parsed by sqlparser; the planner checks it against the v1 subset.
     Select(Box<Query>),
     /// `insert into deploy.<deployment> [(columns)] values (...), ...`. The values are
@@ -157,6 +161,8 @@ pub fn parse_statement(sql: &str) -> Result<Statement, ParseError> {
     match words.as_slice() {
         ["deploy", ..] => parse_deploy(sql),
         ["drop", "deploy", ..] => parse_drop_deploy(sql),
+        ["drop", "table", ..] => parse_drop_table(sql),
+        ["drop", "query", ..] => parse_drop_query(sql),
         ["insert", ..] => parse_insert(sql),
         ["show", "deployments"] => Ok(Statement::ShowDeployments),
         ["show", "tasks"] => Ok(Statement::ShowTasks),
@@ -366,6 +372,52 @@ fn parse_drop_deploy(sql: &str) -> Result<Statement, ParseError> {
     let name = name(parser.parse_identifier()?)?;
     expect_end(&mut parser)?;
     Ok(Statement::DropDeploy { name })
+}
+
+/// `drop table <name>`
+fn parse_drop_table(sql: &str) -> Result<Statement, ParseError> {
+    let dialect = GenericDialect {};
+    let mut parser = Parser::new(&dialect).try_with_sql(sql)?;
+    expect_word(&mut parser, "drop")?;
+    expect_word(&mut parser, "table")?;
+    let name = name(parser.parse_identifier()?)?;
+    expect_end(&mut parser)?;
+    Ok(Statement::DropTable { name })
+}
+
+/// `drop query <id>`. Query ids are short hex strings that may start with a digit, so the id
+/// is one word (or a quoted string or identifier), taken as written apart from case.
+fn parse_drop_query(sql: &str) -> Result<Statement, ParseError> {
+    let mut words = sql.split_whitespace().skip(2);
+    let id = match (words.next(), words.next()) {
+        (Some(id), None) => id,
+        (None, _) => {
+            return Err(ParseError::Syntax(
+                "expected a query id after DROP QUERY".to_string(),
+            ))
+        }
+        (Some(_), Some(extra)) => {
+            return Err(ParseError::Syntax(format!(
+                "expected end of statement, found: {extra}"
+            )))
+        }
+    };
+    let unquoted = ['\'', '"', '`']
+        .into_iter()
+        .find_map(|q| {
+            id.strip_prefix(q)
+                .and_then(|rest| rest.strip_suffix(q))
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| id.to_lowercase());
+    if unquoted.is_empty()
+        || !unquoted
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(ParseError::Syntax(format!("invalid query id: {id}")));
+    }
+    Ok(Statement::DropQuery { id: unquoted })
 }
 
 /// Consumes the unquoted word `word` (case-insensitive).

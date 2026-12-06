@@ -84,7 +84,8 @@ fn other_statements_are_unsupported() {
         "show",
         "show tables extra",
         "show tasks extra",
-        "drop table t",
+        "drop tables t",
+        "drop queries q",
         "deployx f() as d",
     ] {
         assert_eq!(
@@ -148,6 +149,54 @@ fn parses_drop_deploy_case_insensitively() {
             name: "special_stream".into()
         }
     );
+}
+
+#[test]
+fn parses_drop_table_and_drop_query() {
+    assert_eq!(
+        parse_statement("DROP Table Evens").unwrap(),
+        Statement::DropTable {
+            name: "evens".into()
+        }
+    );
+    assert_eq!(
+        parse_statement("drop table \"Mixed\"").unwrap(),
+        Statement::DropTable {
+            name: "Mixed".into()
+        }
+    );
+    assert_eq!(
+        parse_statement("Drop QUERY 0a1B2c3d").unwrap(),
+        Statement::DropQuery {
+            id: "0a1b2c3d".into()
+        }
+    );
+    assert_eq!(
+        parse_statement("drop query 'abc123'").unwrap(),
+        Statement::DropQuery {
+            id: "abc123".into()
+        }
+    );
+    assert_eq!(
+        parse_statement("drop table __x"),
+        Err(ParseError::ReservedName("__x".into()))
+    );
+}
+
+#[test]
+fn malformed_drop_table_and_drop_query_are_syntax_errors() {
+    for sql in [
+        "drop table",
+        "drop table a b",
+        "drop table 'a'",
+        "drop query",
+        "drop query a b",
+        "drop query a;b",
+        "drop query ''",
+    ] {
+        let err = parse_statement(sql).unwrap_err();
+        assert!(matches!(err, ParseError::Syntax(_)), "{sql}: {err:?}");
+    }
 }
 
 #[test]
