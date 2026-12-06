@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use arrow::array::{ArrayRef, StringArray, UInt32Array, UInt64Array};
+use arrow::array::{ArrayRef, BooleanArray, StringArray, UInt32Array, UInt64Array};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::error::ArrowError;
 use arrow::record_batch::RecordBatch;
@@ -13,16 +13,24 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::pulse_db::catalog::{Catalog, CatalogError, Clock, SystemClock, TaskState};
+use crate::pulse_db::catalog::{
+    Catalog, CatalogError, Clock, QueryEndpoint, QueryKind, StreamingQuery, SystemClock, Table,
+    TaskState,
+};
+use crate::pulse_db::exchange::SubscriberMode;
 use crate::pulse_db::scheduler::task_scheduler::{SchedulerError, TaskScheduler};
-use crate::pulse_db::sql::deploy::{convert_args, DeployError, DeploymentDropHook, NoDependents};
+use crate::pulse_db::sql::batch::{BatchArgs, BatchSources};
+use crate::pulse_db::sql::deploy::{convert_args, DeployError, DeploymentDropHook};
 use crate::pulse_db::sql::expr::EvalContext;
 use crate::pulse_db::sql::insert::{values_batch, InsertError, DEFAULT_INSERT_TIMEOUT};
 use crate::pulse_db::sql::live_tail::DeploymentSources;
 use crate::pulse_db::sql::parser::{parse_statement, split_statements, ParseError, Statement};
-use crate::pulse_db::sql::planner::{plan_select, PlanError, SourceRef, SourceRegistry};
+use crate::pulse_db::sql::planner::{
+    plan_select, select_source, PlanError, SourceRef, SourceRegistry,
+};
+use crate::pulse_db::sql::streaming::{QueryState, StreamingQueries};
 use crate::pulse_db::sql::table_source::TableSources;
-use crate::pulse_db::storage::TableStorage;
+use crate::pulse_db::storage::{StorageError, TableStorage};
 
 /// One item of a statement's result.
 #[derive(Debug, Clone, PartialEq)]
@@ -49,6 +57,10 @@ pub enum SqlError {
     Plan(#[from] PlanError),
     #[error("{0}")]
     Insert(#[from] InsertError),
+    #[error("storage error: {0}")]
+    Storage(#[from] StorageError),
+    #[error("create table ... as requires a batch(...) source in v1, got {0}")]
+    CreateTableAsSource(String),
     #[error("statement cancelled")]
     Cancelled,
     #[error("result receiver closed")]
@@ -60,29 +72,56 @@ pub enum SqlError {
 pub struct SqlEngine {
     scheduler: TaskScheduler,
     catalog: Arc<Catalog>,
+    storage: Arc<TableStorage>,
     drop_hook: Arc<dyn DeploymentDropHook>,
     sources: SourceRegistry,
+    /// Sources of streaming queries: `batch(deploy.<name>, ...)` over blocking subscriptions.
+    streaming_sources: SourceRegistry,
+    queries: StreamingQueries,
     clock: Arc<dyn Clock>,
     insert_timeout: Duration,
 }
 
 impl SqlEngine {
-    /// An engine whose `drop deploy` hook is [`NoDependents`]. `select` queries can read
-    /// tables in `storage` (snapshots) and `deploy.<name>` (live tails). The catalog is the
-    /// storage's catalog.
+    /// An engine whose `drop deploy` hook stops the streaming queries that depend on the
+    /// dropped deployment. `select` queries can read tables in `storage` (snapshots) and
+    /// `deploy.<name>` (live tails); `create table ... as` writes to tables in `storage`. The
+    /// catalog is the storage's catalog. Streaming queries run until the engine's shutdown
+    /// token (see [`SqlEngine::with_shutdown`]) is cancelled.
     pub fn new(scheduler: TaskScheduler, storage: Arc<TableStorage>) -> Self {
         let catalog = storage.catalog().clone();
         let sources = SourceRegistry::new()
-            .with_tables(Arc::new(TableSources::new(storage)))
+            .with_tables(Arc::new(TableSources::new(storage.clone())))
             .with_deployments(Arc::new(DeploymentSources::new(scheduler.clone())));
+        let blocking = DeploymentSources::with_mode(scheduler.clone(), SubscriberMode::Blocking);
+        let streaming_sources = SourceRegistry::new()
+            .with_table_function("batch", Arc::new(BatchSources::new(Arc::new(blocking))));
+        let queries = StreamingQueries::new(storage.clone(), CancellationToken::new());
         Self {
             scheduler,
             catalog,
-            drop_hook: Arc::new(NoDependents),
+            storage,
+            drop_hook: Arc::new(queries.clone()),
             sources,
+            streaming_sources,
+            queries,
             clock: Arc::new(SystemClock),
             insert_timeout: DEFAULT_INSERT_TIMEOUT,
         }
+    }
+
+    /// Streaming queries started by this engine stop when `shutdown` is cancelled (they stay
+    /// in the catalog). Call before running any statement; this also resets the `drop deploy`
+    /// hook to the engine's streaming queries.
+    pub fn with_shutdown(mut self, shutdown: CancellationToken) -> Self {
+        self.queries = StreamingQueries::new(self.storage.clone(), shutdown);
+        self.drop_hook = Arc::new(self.queries.clone());
+        self
+    }
+
+    /// The streaming queries started by this engine.
+    pub fn streaming_queries(&self) -> &StreamingQueries {
+        &self.queries
     }
 
     /// Replaces the clock `now()` is read from (the system clock by default).
@@ -132,6 +171,16 @@ impl SqlEngine {
         let batch = match statement {
             Statement::ShowDeployments => show_deployments(&self.deployments()?)?,
             Statement::ShowTasks => show_tasks(&self.deployments()?)?,
+            Statement::ShowTables => show_tables(&self.catalog.snapshot()?.tables)?,
+            Statement::ShowQueries => {
+                let queries = self.catalog.snapshot()?.queries;
+                show_queries(&queries, &self.queries)?
+            }
+            Statement::CreateTableAs { name, query, sql } => {
+                let id = self.create_table_as(&name, &query, &sql, ct).await?;
+                let status = format!("created table {name} (streaming query {id})");
+                return send(out, ct, SqlOutput::Status(status)).await;
+            }
             Statement::Deploy {
                 function,
                 args,
@@ -211,6 +260,84 @@ impl SqlEngine {
             send(out, ct, SqlOutput::Status(status)).await?;
         }
         Ok(())
+    }
+
+    /// `create table <name> as (select ... from batch(deploy.x, n, 'interval') [where ...])`:
+    /// subscribes to the deployment's exchange as a blocking subscriber, creates the streaming
+    /// table with the query's output schema, records the query in the catalog and starts it in
+    /// the background. Returns the query's id once it is registered. Errors if the table
+    /// exists or the source is not `batch(...)`.
+    async fn create_table_as(
+        &self,
+        name: &str,
+        query: &sqlparser::ast::Query,
+        sql: &str,
+        ct: &CancellationToken,
+    ) -> Result<String, SqlError> {
+        if self.catalog.table(name)?.is_some() {
+            return Err(CatalogError::TableExists(name.to_string()).into());
+        }
+        let source = match select_source(query)? {
+            SourceRef::TableFunction { name, args } if name == "batch" => {
+                BatchArgs::from_exprs(&args)
+                    .map_err(|e| PlanError::Source(Box::new(e)))?
+                    .source
+            }
+            other => return Err(SqlError::CreateTableAsSource(other.to_string())),
+        };
+        let deployment = source
+            .strip_prefix("deploy.")
+            .filter(|name| !name.contains('.'))
+            .ok_or_else(|| {
+                PlanError::Unsupported(format!(
+                    "batch() source {source} (only deploy.<name> streams are supported)"
+                ))
+            })?
+            .to_string();
+
+        let query_start_ts = self.clock.now_micros();
+        let planned = tokio::select! {
+            _ = ct.cancelled() => return Err(SqlError::Cancelled),
+            planned = plan_select(query, &self.streaming_sources, EvalContext::new(query_start_ts)) => planned?,
+        };
+        // `now()` is evaluated once per window; `query_start_ts()` stays the time the query
+        // was created (the catalog's `StreamingQuery::query_start_ts`).
+        let clock = self.clock.clone();
+        let start_ctx = EvalContext::new(query_start_ts);
+        let pipeline =
+            planned.with_context_fn(Box::new(move || start_ctx.with_now(clock.now_micros())));
+
+        self.storage
+            .create_table(name, pipeline.schema().clone(), true)?;
+        let query = StreamingQuery {
+            id: self.new_query_id()?,
+            sql: sql.to_string(),
+            kind: QueryKind::CreateTableAs,
+            query_start_ts,
+            sources: vec![QueryEndpoint::Deployment(deployment)],
+            target: QueryEndpoint::Table(name.to_string()),
+            cursors: BTreeMap::new(),
+        };
+        if let Err(err) = self.catalog.create_query(query.clone()) {
+            // The table has no commits (and no files) yet.
+            if let Err(drop_err) = self.catalog.drop_table(name) {
+                tracing::warn!(table = name, error = %drop_err, "cannot remove table");
+            }
+            return Err(err.into());
+        }
+        self.queries
+            .start_create_table_as(&query, name.to_string(), pipeline);
+        Ok(query.id)
+    }
+
+    /// A short id not used by any streaming query in the catalog.
+    fn new_query_id(&self) -> Result<String, SqlError> {
+        loop {
+            let id = Uuid::new_v4().simple().to_string()[..8].to_string();
+            if self.catalog.query(&id)?.is_none() {
+                return Ok(id);
+            }
+        }
     }
 
     /// `deploy function(args) as name`: a one-task deployment. The function must be registered
@@ -418,4 +545,86 @@ fn show_tasks(rows: &[DeploymentRow]) -> Result<RecordBatch, ArrowError> {
         )),
     ];
     RecordBatch::try_new(tasks_schema(), columns)
+}
+
+/// Columns of `show tables`.
+pub fn tables_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("name", DataType::Utf8, false),
+        Field::new("streaming", DataType::Boolean, false),
+        Field::new("commit_count", DataType::UInt64, false),
+        Field::new("row_count", DataType::UInt64, false),
+    ]))
+}
+
+/// Columns of `show queries`.
+pub fn queries_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Utf8, false),
+        Field::new("kind", DataType::Utf8, false),
+        Field::new("state", DataType::Utf8, false),
+        Field::new("target", DataType::Utf8, false),
+        Field::new("sql", DataType::Utf8, false),
+    ]))
+}
+
+pub fn query_kind_name(kind: QueryKind) -> &'static str {
+    match kind {
+        QueryKind::CreateTableAs => "create_table_as",
+        QueryKind::StreamingInsert => "streaming_insert",
+    }
+}
+
+fn endpoint_name(endpoint: &QueryEndpoint) -> String {
+    match endpoint {
+        QueryEndpoint::Deployment(name) => format!("deploy.{name}"),
+        QueryEndpoint::Table(name) => name.clone(),
+    }
+}
+
+/// One row per table, sorted by name.
+fn show_tables(tables: &BTreeMap<String, Table>) -> Result<RecordBatch, ArrowError> {
+    let columns: Vec<ArrayRef> = vec![
+        Arc::new(StringArray::from_iter_values(
+            tables.values().map(|t| t.name.as_str()),
+        )),
+        Arc::new(BooleanArray::from_iter(
+            tables.values().map(|t| Some(t.streaming)),
+        )),
+        Arc::new(UInt64Array::from_iter_values(
+            tables.values().map(|t| t.commits.len() as u64),
+        )),
+        Arc::new(UInt64Array::from_iter_values(
+            tables
+                .values()
+                .map(|t| t.commits.iter().map(|c| c.row_count).sum::<u64>()),
+        )),
+    ];
+    RecordBatch::try_new(tables_schema(), columns)
+}
+
+/// One row per streaming query in the catalog, sorted by id, with its state on this node.
+fn show_queries(
+    queries: &BTreeMap<String, StreamingQuery>,
+    running: &StreamingQueries,
+) -> Result<RecordBatch, ArrowError> {
+    let states: Vec<QueryState> = queries.keys().map(|id| running.state(id)).collect();
+    let columns: Vec<ArrayRef> = vec![
+        Arc::new(StringArray::from_iter_values(
+            queries.values().map(|q| q.id.as_str()),
+        )),
+        Arc::new(StringArray::from_iter_values(
+            queries.values().map(|q| query_kind_name(q.kind)),
+        )),
+        Arc::new(StringArray::from_iter_values(
+            states.iter().map(|s| s.name()),
+        )),
+        Arc::new(StringArray::from_iter_values(
+            queries.values().map(|q| endpoint_name(&q.target)),
+        )),
+        Arc::new(StringArray::from_iter_values(
+            queries.values().map(|q| q.sql.as_str()),
+        )),
+    ];
+    RecordBatch::try_new(queries_schema(), columns)
 }

@@ -68,13 +68,21 @@ fn parses_show_statements_case_insensitively() {
         parse_statement("show\ntasks").unwrap(),
         Statement::ShowTasks
     );
+    assert_eq!(
+        parse_statement("SHOW Tables").unwrap(),
+        Statement::ShowTables
+    );
+    assert_eq!(
+        parse_statement("show queries").unwrap(),
+        Statement::ShowQueries
+    );
 }
 
 #[test]
 fn other_statements_are_unsupported() {
     for sql in [
         "show",
-        "show tables",
+        "show tables extra",
         "show tasks extra",
         "drop table t",
         "deployx f() as d",
@@ -210,6 +218,20 @@ fn insert_target_must_be_a_deployment() {
     }
 }
 
+fn create_table_as(sql: &str) -> (String, String) {
+    match parse_statement(sql).unwrap() {
+        Statement::CreateTableAs {
+            name,
+            query,
+            sql: text,
+        } => {
+            assert_eq!(text, sql);
+            (name, query.to_string())
+        }
+        other => panic!("expected create table as, got {other:?}"),
+    }
+}
+
 #[test]
 fn insert_select_names_the_unsupported_source() {
     let err = parse_statement("insert into deploy.x (id) select id from deploy.y").unwrap_err();
@@ -243,6 +265,48 @@ fn malformed_inserts_are_syntax_errors() {
             matches!(parse_statement(sql), Err(ParseError::Syntax(_))),
             "{sql}: {:?}",
             parse_statement(sql)
+        );
+    }
+}
+
+#[test]
+fn parses_create_table_as_with_or_without_parentheses() {
+    let (name, query) = create_table_as(
+        "CREATE TABLE Filtered AS (select n from batch(deploy.c, 10_000, '5 seconds') where n > 1)",
+    );
+    assert_eq!(name, "filtered");
+    assert_eq!(
+        query,
+        "SELECT n FROM batch(deploy.c, 10_000, '5 seconds') WHERE n > 1"
+    );
+
+    let (name, query) = create_table_as("create table t as ((select * from deploy.c))");
+    assert_eq!(name, "t");
+    assert_eq!(query, "SELECT * FROM deploy.c");
+
+    let (_, query) = create_table_as("create table t as select * from deploy.c limit 3");
+    assert_eq!(query, "SELECT * FROM deploy.c LIMIT 3");
+}
+
+#[test]
+fn malformed_create_table_as_is_rejected() {
+    for sql in [
+        "create table t",
+        "create table t (n int)",
+        "create table t as",
+        "create table t as (select 1) extra",
+        "create table __t as select * from deploy.c",
+    ] {
+        assert!(parse_statement(sql).is_err(), "{sql} should not parse");
+    }
+    for sql in [
+        "create table t as select 1 union select 2",
+        // A limit outside the parentheses would make the parenthesised query a subquery.
+        "create table t as (select * from deploy.c) limit 3",
+    ] {
+        assert!(
+            matches!(parse_statement(sql), Err(ParseError::Unsupported(_))),
+            "{sql} should be unsupported"
         );
     }
 }

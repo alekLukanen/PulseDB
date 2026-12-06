@@ -1,7 +1,7 @@
 //! Statement splitting and the small hand-written parser for statements sqlparser does not
 //! handle (see `docs/ARCHITECTURE.md` §10.1).
 
-use sqlparser::ast::{Expr, Ident, Query};
+use sqlparser::ast::{Expr, Ident, Query, SetExpr};
 use sqlparser::dialect::GenericDialect;
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError};
@@ -42,6 +42,10 @@ pub enum Statement {
     ShowDeployments,
     /// `show tasks`
     ShowTasks,
+    /// `show tables`
+    ShowTables,
+    /// `show queries`
+    ShowQueries,
     /// `deploy <function>(<args>) as <name>`. The args are unchecked expressions; the
     /// executor requires them to be literals matching the function's signature.
     Deploy {
@@ -60,6 +64,13 @@ pub enum Statement {
         /// The column list; `None` when omitted (values are then positional).
         columns: Option<Vec<String>>,
         rows: Vec<Vec<Expr>>,
+    },
+    /// `create table <name> as [(]select ...[)]`: a streaming `CreateTableAs` query. `sql` is
+    /// the statement text, recorded in the catalog.
+    CreateTableAs {
+        name: String,
+        query: Box<Query>,
+        sql: String,
     },
 }
 
@@ -149,6 +160,9 @@ pub fn parse_statement(sql: &str) -> Result<Statement, ParseError> {
         ["insert", ..] => parse_insert(sql),
         ["show", "deployments"] => Ok(Statement::ShowDeployments),
         ["show", "tasks"] => Ok(Statement::ShowTasks),
+        ["show", "tables"] => Ok(Statement::ShowTables),
+        ["show", "queries"] => Ok(Statement::ShowQueries),
+        ["create", "table", ..] => parse_create_table_as(sql),
         [first, ..] if first.starts_with("select") => parse_select(sql),
         _ => Err(ParseError::Unsupported(sql.to_string())),
     }
@@ -159,12 +173,15 @@ pub fn parse_statement(sql: &str) -> Result<Statement, ParseError> {
 /// the number's text.
 pub fn parse_sql(sql: &str) -> Result<Vec<sqlparser::ast::Statement>, ParseError> {
     let dialect = GenericDialect {};
-    let tokens = Tokenizer::new(&dialect, sql)
+    Ok(parser_for(&dialect, sql)?.parse_statements()?)
+}
+
+/// A sqlparser parser over `sql` that accepts `10_000`-style numbers (see [`parse_sql`]).
+fn parser_for<'a>(dialect: &'a GenericDialect, sql: &str) -> Result<Parser<'a>, ParseError> {
+    let tokens = Tokenizer::new(dialect, sql)
         .tokenize_with_location()
         .map_err(ParserError::from)?;
-    Ok(Parser::new(&dialect)
-        .with_tokens_with_locations(merge_number_underscores(tokens))
-        .parse_statements()?)
+    Ok(Parser::new(dialect).with_tokens_with_locations(merge_number_underscores(tokens)))
 }
 
 /// The generic dialect tokenizes `10_000` as the number `10` followed by the word `_000`;
@@ -307,6 +324,37 @@ fn insert_source(query: &Query) -> String {
         },
         other => other.to_string(),
     }
+}
+
+/// `create table <name> as (select ...)`; the parentheses around the query are optional.
+/// Numbers in the query may contain `_` (`batch(deploy.x, 10_000, '5 seconds')`).
+fn parse_create_table_as(sql: &str) -> Result<Statement, ParseError> {
+    let dialect = GenericDialect {};
+    let mut parser = parser_for(&dialect, sql)?;
+    expect_word(&mut parser, "create")?;
+    expect_word(&mut parser, "table")?;
+    let table = name(parser.parse_identifier()?)?;
+    parser.expect_keyword_is(Keyword::AS)?;
+    let mut query = parser.parse_query()?;
+    expect_end(&mut parser)?;
+    // `(select ...)` parses as a query whose body is the parenthesised query; unwrap it when
+    // the outer query adds nothing (no `order by`, `limit`, ...).
+    while let SetExpr::Query(inner) = query.body.as_ref() {
+        if query.to_string() != format!("({inner})") {
+            break;
+        }
+        query = inner.clone();
+    }
+    if !matches!(query.body.as_ref(), SetExpr::Select(_)) {
+        return Err(ParseError::Unsupported(format!(
+            "create table ... as requires a select query, got: {query}"
+        )));
+    }
+    Ok(Statement::CreateTableAs {
+        name: table,
+        query,
+        sql: sql.to_string(),
+    })
 }
 
 /// `drop deploy <name>`

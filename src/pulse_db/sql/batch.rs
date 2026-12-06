@@ -23,7 +23,7 @@ use tokio::time::Instant;
 
 use super::deploy::interval_value;
 use super::parser::name;
-use super::planner::{BatchSource, BoxFuture, PlanError};
+use super::planner::{BatchSource, BoxFuture, PlanError, SourceRef, SourceResolver};
 use crate::pulse_db::exchange::Subscriber;
 
 const NANOS_PER_DAY: i128 = 86_400 * 1_000_000_000;
@@ -69,9 +69,16 @@ impl BatchArgs {
                 named => Err(BatchArgError::NamedArg(named.to_string())),
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let [source, rows, interval] = exprs.as_slice() else {
+        Self::from_exprs(&exprs)
+    }
+
+    /// Like [`BatchArgs::from_args`], for the argument expressions of a planner
+    /// [`SourceRef::TableFunction`].
+    pub fn from_exprs<E: std::borrow::Borrow<Expr>>(exprs: &[E]) -> Result<Self, BatchArgError> {
+        let [source, rows, interval] = exprs else {
             return Err(BatchArgError::ArgCount(exprs.len()));
         };
+        let (source, rows, interval) = (source.borrow(), rows.borrow(), interval.borrow());
         Ok(Self {
             source: source_name(source)?,
             rows: row_count(rows)?,
@@ -152,6 +159,90 @@ pub fn to_duration(value: IntervalMonthDayNano) -> Result<Duration, String> {
     u64::try_from(nanos)
         .map(Duration::from_nanos)
         .map_err(|_| "too large".to_string())
+}
+
+/// Resolves the `batch(source, n, 'interval')` table function: checks the args, opens the
+/// inner source through `streams` and windows it. Each window is yielded as one batch by a
+/// [`WindowSource`]. In v1 the inner source must be a deployment stream, `deploy.<name>`.
+pub struct BatchSources {
+    streams: std::sync::Arc<dyn SourceResolver>,
+}
+
+impl BatchSources {
+    /// `streams` opens the inner `deploy.<name>` sources (lossy for ad-hoc queries, blocking
+    /// for persisted streaming queries).
+    pub fn new(streams: std::sync::Arc<dyn SourceResolver>) -> Self {
+        Self { streams }
+    }
+
+    async fn open(&self, args: &[Expr]) -> Result<WindowSource<Box<dyn BatchSource>>, PlanError> {
+        let args = BatchArgs::from_exprs(args).map_err(|e| PlanError::Source(Box::new(e)))?;
+        let inner = match args.source.split_once('.') {
+            Some(("deploy", name)) if !name.contains('.') => SourceRef::Deployment {
+                name: name.to_string(),
+            },
+            _ => {
+                return Err(PlanError::Unsupported(format!(
+                    "batch() source {} (only deploy.<name> streams are supported)",
+                    args.source
+                )))
+            }
+        };
+        let source = self.streams.resolve(&inner).await?;
+        Ok(WindowSource::new(Windower::from_args(source, &args)))
+    }
+}
+
+impl SourceResolver for BatchSources {
+    fn resolve<'a>(
+        &'a self,
+        source: &'a SourceRef,
+    ) -> BoxFuture<'a, Result<Box<dyn BatchSource>, PlanError>> {
+        Box::pin(async move {
+            match source {
+                SourceRef::TableFunction { name, args } if name == "batch" => self
+                    .open(args)
+                    .await
+                    .map(|s| Box::new(s) as Box<dyn BatchSource>),
+                other => Err(PlanError::UnknownSource(other.to_string())),
+            }
+        })
+    }
+}
+
+/// A [`BatchSource`] yielding each [`Window`] of a [`Windower`] as one batch, so a planner
+/// pipeline filters and projects a window as one unit (with one `now()`).
+pub struct WindowSource<S> {
+    windower: Windower<S>,
+}
+
+impl<S: BatchSource> WindowSource<S> {
+    pub fn new(windower: Windower<S>) -> Self {
+        Self { windower }
+    }
+}
+
+impl<S: BatchSource> BatchSource for WindowSource<S> {
+    fn schema(&self) -> SchemaRef {
+        self.windower.schema()
+    }
+
+    fn next_batch(&mut self) -> BoxFuture<'_, Result<Option<RecordBatch>, PlanError>> {
+        Box::pin(async move {
+            match self.windower.next_window().await? {
+                Some(window) => Ok(Some(
+                    window
+                        .concat()
+                        .map_err(|e| PlanError::Source(Box::new(e)))?,
+                )),
+                None => Ok(None),
+            }
+        })
+    }
+
+    fn dropped_batches(&self) -> u64 {
+        self.windower.dropped_batches()
+    }
 }
 
 /// A [`BatchSource`] over an exchange [`Subscriber`]. Cancel safe when the subscriber's `next`

@@ -135,7 +135,8 @@ impl Worker {
 
         let pulse_client = PulseClientServer::new(PulseClientService::new(
             SqlEngine::new(self.scheduler.clone(), self.storage.clone())
-                .with_insert_timeout(self.config.insert_timeout()),
+                .with_insert_timeout(self.config.insert_timeout())
+                .with_shutdown(ct.child_token()),
             ct.clone(),
         ))
         .max_decoding_message_size(5 * 1024 * 1024)

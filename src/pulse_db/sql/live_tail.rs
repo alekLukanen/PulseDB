@@ -1,9 +1,11 @@
 //! `deploy.<name>` sources for live tails (see `docs/ARCHITECTURE.md` §10.3).
 //!
 //! [`DeploymentSources`] resolves [`SourceRef::Deployment`] by subscribing to the deployment's
-//! exchange as a **lossy** subscriber, so a slow tail never holds back the deployment's tasks:
-//! batches are dropped for it while its queue is full, and counted. The exchange is live-only,
-//! so a tail only sees batches published after it subscribed. Dropping the source unsubscribes.
+//! exchange, by default as a **lossy** subscriber, so a slow tail never holds back the
+//! deployment's tasks: batches are dropped for it while its queue is full, and counted.
+//! Persisted streaming queries subscribe as **blocking** subscribers instead. The exchange is
+//! live-only, so a tail only sees batches published after it subscribed. Dropping the source
+//! unsubscribes.
 
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
@@ -26,11 +28,19 @@ pub enum LiveTailError {
 #[derive(Clone)]
 pub struct DeploymentSources {
     scheduler: TaskScheduler,
+    mode: SubscriberMode,
 }
 
 impl DeploymentSources {
+    /// Lossy subscriptions, for live tails.
     pub fn new(scheduler: TaskScheduler) -> Self {
-        Self { scheduler }
+        Self::with_mode(scheduler, SubscriberMode::Lossy)
+    }
+
+    /// Subscriptions in `mode`: blocking for persisted streaming queries, which backpressure
+    /// the deployment's tasks.
+    pub fn with_mode(scheduler: TaskScheduler, mode: SubscriberMode) -> Self {
+        Self { scheduler, mode }
     }
 
     fn open(&self, name: &str) -> Result<DeploymentSource, PlanError> {
@@ -51,7 +61,7 @@ impl DeploymentSources {
         // A closed exchange means the deployment was dropped in the meantime.
         let subscriber = output
             .exchange
-            .subscribe(SubscriberMode::Lossy)
+            .subscribe(self.mode)
             .map_err(|_| unknown())?;
         Ok(DeploymentSource {
             schema: output.output_schema,
@@ -75,8 +85,8 @@ impl SourceResolver for DeploymentSources {
     }
 }
 
-/// A lossy subscription to a deployment's exchange. It ends when the exchange is closed (the
-/// deployment was dropped) and unsubscribes when dropped.
+/// A subscription to a deployment's exchange (lossy unless opened for a streaming query). It
+/// ends when the exchange is closed (the deployment was dropped) and unsubscribes when dropped.
 pub struct DeploymentSource {
     schema: SchemaRef,
     subscriber: Box<dyn Subscriber>,
