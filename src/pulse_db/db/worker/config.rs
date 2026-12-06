@@ -49,6 +49,8 @@ pub enum WorkerConfigError {
     RestartBackoffMaxBelowBase,
     #[error("task_input_buffer_batches must be greater than zero")]
     TaskInputBufferIsZero,
+    #[error("insert_timeout_ms must be greater than zero")]
+    InsertTimeoutIsZero,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -85,6 +87,9 @@ pub struct WorkerConfig {
     /// Per-task input queue size, in batches.
     #[serde(default = "default_task_input_buffer_batches")]
     pub task_input_buffer_batches: usize,
+    /// How long a one-shot `insert ... values` waits for input queue space before failing.
+    #[serde(default = "default_insert_timeout_ms")]
+    pub insert_timeout_ms: u64,
 }
 
 fn default_heartbeat_interval_ms() -> u64 {
@@ -109,6 +114,10 @@ fn default_restart_backoff_max_ms() -> u64 {
 
 fn default_task_input_buffer_batches() -> usize {
     crate::pulse_db::input::DEFAULT_TASK_INPUT_BUFFER_BATCHES
+}
+
+fn default_insert_timeout_ms() -> u64 {
+    crate::pulse_db::sql::DEFAULT_INSERT_TIMEOUT.as_millis() as u64
 }
 
 impl WorkerConfig {
@@ -144,6 +153,9 @@ impl WorkerConfig {
         if self.task_input_buffer_batches == 0 {
             return Err(WorkerConfigError::TaskInputBufferIsZero);
         }
+        if self.insert_timeout_ms == 0 {
+            return Err(WorkerConfigError::InsertTimeoutIsZero);
+        }
         Ok(())
     }
 
@@ -157,6 +169,10 @@ impl WorkerConfig {
 
     pub fn restart_backoff_max(&self) -> std::time::Duration {
         std::time::Duration::from_millis(self.restart_backoff_max_ms)
+    }
+
+    pub fn insert_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.insert_timeout_ms)
     }
 
     pub fn log_level(&self) -> tracing::Level {

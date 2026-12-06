@@ -20,6 +20,10 @@ pub enum ParseError {
     Syntax(String),
     #[error("name {0} is reserved (names starting with __ are reserved)")]
     ReservedName(String),
+    #[error("insert target must be deploy.<name>, got {0}")]
+    InsertTarget(String),
+    #[error("insert from {0} is not supported yet: only insert ... values is")]
+    InsertSource(String),
 }
 
 impl From<ParserError> for ParseError {
@@ -49,6 +53,14 @@ pub enum Statement {
     DropDeploy { name: String },
     /// `select ...`, parsed by sqlparser; the planner checks it against the v1 subset.
     Select(Box<Query>),
+    /// `insert into deploy.<deployment> [(columns)] values (...), ...`. The values are
+    /// unchecked expressions; the executor requires literals matching the input schema.
+    Insert {
+        deployment: String,
+        /// The column list; `None` when omitted (values are then positional).
+        columns: Option<Vec<String>>,
+        rows: Vec<Vec<Expr>>,
+    },
 }
 
 /// Splits `sql` into its `;`-separated statements, trimmed. Semicolons inside quoted strings,
@@ -134,6 +146,7 @@ pub fn parse_statement(sql: &str) -> Result<Statement, ParseError> {
     match words.as_slice() {
         ["deploy", ..] => parse_deploy(sql),
         ["drop", "deploy", ..] => parse_drop_deploy(sql),
+        ["insert", ..] => parse_insert(sql),
         ["show", "deployments"] => Ok(Statement::ShowDeployments),
         ["show", "tasks"] => Ok(Statement::ShowTasks),
         [first, ..] if first.starts_with("select") => parse_select(sql),
@@ -216,6 +229,83 @@ fn parse_select(sql: &str) -> Result<Statement, ParseError> {
     match (statements.pop(), statements.is_empty()) {
         (Some(sqlparser::ast::Statement::Query(query)), true) => Ok(Statement::Select(query)),
         _ => Err(ParseError::Unsupported(sql.to_string())),
+    }
+}
+
+/// `insert into deploy.<name> [(col, ...)] values (expr, ...), ...`. Other sources
+/// (`select ...`) are rejected with [`ParseError::InsertSource`] naming the source.
+fn parse_insert(sql: &str) -> Result<Statement, ParseError> {
+    let dialect = GenericDialect {};
+    let mut parser = Parser::new(&dialect).try_with_sql(sql)?;
+    expect_word(&mut parser, "insert")?;
+    expect_word(&mut parser, "into")?;
+    let target = parser.parse_object_name(false)?;
+    let deployment = match target.0.as_slice() {
+        [schema, table] => match (schema.as_ident(), table.as_ident()) {
+            (Some(schema), Some(table))
+                if schema.quote_style.is_none() && schema.value.eq_ignore_ascii_case("deploy") =>
+            {
+                name(table.clone())?
+            }
+            _ => return Err(ParseError::InsertTarget(target.to_string())),
+        },
+        _ => return Err(ParseError::InsertTarget(target.to_string())),
+    };
+    // `(` starts a column list unless it opens a parenthesized query, as in `insert into t (select ...)`.
+    let columns = if parser.peek_token().token == Token::LParen
+        && !matches!(
+            &parser.peek_nth_token(1).token,
+            Token::Word(w) if w.keyword == Keyword::SELECT || w.keyword == Keyword::WITH
+        ) {
+        parser.expect_token(&Token::LParen)?;
+        let idents = parser.parse_comma_separated(|p| p.parse_identifier())?;
+        parser.expect_token(&Token::RParen)?;
+        Some(
+            idents
+                .into_iter()
+                .map(name)
+                .collect::<Result<Vec<_>, _>>()?,
+        )
+    } else {
+        None
+    };
+    if !parser.parse_keyword(Keyword::VALUES) {
+        let query = parser.parse_query()?;
+        return Err(ParseError::InsertSource(insert_source(&query)));
+    }
+    let rows = parser.parse_comma_separated(|p| {
+        p.expect_token(&Token::LParen)?;
+        let row = p.parse_comma_separated(Parser::parse_expr)?;
+        p.expect_token(&Token::RParen)?;
+        Ok(row)
+    })?;
+    expect_end(&mut parser)?;
+    Ok(Statement::Insert {
+        deployment,
+        columns,
+        rows,
+    })
+}
+
+/// How an unsupported insert source is named in errors: `select ... from <source>`.
+fn insert_source(query: &Query) -> String {
+    use sqlparser::ast::SetExpr;
+    let mut body = query.body.as_ref();
+    while let SetExpr::Query(inner) = body {
+        body = inner.body.as_ref();
+    }
+    match body {
+        SetExpr::Select(select) => match select.from.as_slice() {
+            [] => "select without from".to_string(),
+            from => format!(
+                "select ... from {}",
+                from.iter()
+                    .map(|t| t.relation.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        },
+        other => other.to_string(),
     }
 }
 
