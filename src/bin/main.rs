@@ -55,7 +55,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     info!("--- Starting PulseDB ---");
 
     let ct = CancellationToken::new();
-    let worker = Worker::new(worker_config);
+    let worker = Worker::new(worker_config)?;
     if let Err(err) = worker.run(ct.child_token()).await {
         error!("{:?}", err);
     }

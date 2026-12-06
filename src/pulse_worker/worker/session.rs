@@ -254,6 +254,7 @@ impl Session<'_> {
             channels,
             args,
             task_ct.clone(),
+            self.session_ct.clone(),
             self.config.task_stop_grace(),
             self.out_tx.clone(),
             done_tx.clone(),
@@ -289,7 +290,9 @@ async fn heartbeat_loop(out_tx: OutboundSender, interval: Duration, ct: Cancella
 }
 
 /// Runs one task in its own tokio task and reports how it ended. Once `ct` is cancelled the
-/// task has `grace` to return before it is aborted.
+/// task has `grace` to return before it is aborted. A task stopped because its session ended
+/// reports nothing: the node treats the session end as the worker being lost and reschedules
+/// the task.
 #[allow(clippy::too_many_arguments)]
 async fn supervise(
     task_id: String,
@@ -298,6 +301,7 @@ async fn supervise(
     channels: TaskChannels,
     args: Vec<ScalarValue>,
     ct: CancellationToken,
+    session_ct: CancellationToken,
     grace: Duration,
     out_tx: OutboundSender,
     done_tx: mpsc::UnboundedSender<String>,
@@ -349,11 +353,15 @@ async fn supervise(
             )),
         ),
     };
-    match &error {
-        Some(error) => warn!("task {} failed: {}", task_id, error),
-        None => info!("task {} finished", task_id),
+    if session_ct.is_cancelled() {
+        info!("task {} stopped with its session", task_id);
+    } else {
+        match &error {
+            Some(error) => warn!("task {} failed: {}", task_id, error),
+            None => info!("task {} finished", task_id),
+        }
+        send_status(&out_tx, &task_id, state, error);
     }
-    send_status(&out_tx, &task_id, state, error);
     let _ = done_tx.send(task_id);
 }
 

@@ -4,5 +4,7 @@
   "data_dir": "data",
   "heartbeat_interval_ms": 5000,
   "heartbeat_missed_limit": 3,
-  "exchange_subscriber_buffer_batches": 16
+  "exchange_subscriber_buffer_batches": 16,
+  "restart_backoff_base_ms": 1000,
+  "restart_backoff_max_ms": 60000
 }

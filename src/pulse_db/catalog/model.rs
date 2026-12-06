@@ -67,6 +67,15 @@ pub struct Task {
     pub worker: Option<String>,
 }
 
+/// New state and worker of one task, for [`Catalog::update_tasks`](super::Catalog::update_tasks).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaskUpdate {
+    pub deployment: String,
+    pub task_id: Uuid,
+    pub state: TaskState,
+    pub worker: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Deployment {
     pub name: String,

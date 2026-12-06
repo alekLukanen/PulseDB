@@ -1,0 +1,381 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use super::registry::*;
+use super::task_scheduler::*;
+use crate::pkg::test_utils::TestContext;
+use crate::pulse_db::catalog::{self, Catalog, TaskState};
+use crate::pulse_db::rpc::v1::convert::TaskState as Reported;
+use crate::pulse_db::rpc::v1::proto::pulse::{db_message, DbMessage};
+use crate::pulse_worker::function::{ArgType, FunctionSignature, ScalarValue};
+
+const TIMEOUT: Duration = Duration::from_secs(5);
+
+fn sig(name: &str, arg_types: Vec<ArgType>) -> FunctionSignature {
+    FunctionSignature {
+        name: name.to_string(),
+        arg_types,
+        output_schema: None,
+        input_schema: None,
+    }
+}
+
+type Rx = mpsc::UnboundedReceiver<Result<DbMessage, tonic::Status>>;
+
+struct Fixture {
+    _ctx: TestContext,
+    catalog: Arc<Catalog>,
+    registry: WorkerRegistry,
+    scheduler: TaskScheduler,
+    ct: CancellationToken,
+}
+
+impl Fixture {
+    fn new(config: SchedulerConfig) -> Self {
+        let ctx = TestContext::new();
+        let catalog = Arc::new(Catalog::load(ctx.temp_dir()).unwrap());
+        let registry = WorkerRegistry::with_catalog(catalog.clone());
+        let scheduler = TaskScheduler::new(registry.clone(), catalog.clone(), config);
+        let ct = CancellationToken::new();
+        let run = scheduler.clone();
+        let run_ct = ct.clone();
+        tokio::spawn(async move { run.run(run_ct).await });
+        Self {
+            _ctx: ctx,
+            catalog,
+            registry,
+            scheduler,
+            ct,
+        }
+    }
+
+    fn worker(&self, max_tasks: u32, functions: Vec<FunctionSignature>) -> (uuid::Uuid, Rx) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let id = self
+            .registry
+            .register(
+                "w".into(),
+                max_tasks,
+                functions,
+                tx,
+                CancellationToken::new(),
+            )
+            .unwrap();
+        (id, rx)
+    }
+
+    fn task_states(&self, deployment: &str) -> Vec<TaskState> {
+        self.scheduler
+            .deployment(deployment)
+            .unwrap()
+            .tasks
+            .iter()
+            .map(|t| t.state)
+            .collect()
+    }
+
+    async fn wait_for(&self, mut cond: impl FnMut(&Self) -> bool) {
+        let deadline = tokio::time::Instant::now() + TIMEOUT;
+        while !cond(self) {
+            assert!(tokio::time::Instant::now() < deadline, "condition not met");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.ct.cancel();
+    }
+}
+
+/// Next `StartTask` task id sent to a fake worker.
+async fn next_start(rx: &mut Rx) -> uuid::Uuid {
+    loop {
+        let msg = tokio::time::timeout(TIMEOUT, rx.recv())
+            .await
+            .expect("message within timeout")
+            .expect("channel open")
+            .unwrap();
+        if let Some(db_message::Msg::StartTask(s)) = msg.msg {
+            return s.task_id.parse().unwrap();
+        }
+    }
+}
+
+#[test]
+fn backoff_doubles_and_caps() {
+    let config = SchedulerConfig {
+        restart_backoff_base: Duration::from_millis(1000),
+        restart_backoff_max: Duration::from_millis(60000),
+    };
+    let delays: Vec<_> = (0..8).map(|n| config.backoff(n).as_millis()).collect();
+    assert_eq!(
+        delays,
+        vec![1000, 2000, 4000, 8000, 16000, 32000, 60000, 60000]
+    );
+    assert_eq!(config.backoff(200), Duration::from_millis(60000));
+}
+
+#[test]
+fn backoff_resets_after_running_for_the_max() {
+    let config = SchedulerConfig::default();
+    assert_eq!(
+        config.next_failure(3, Duration::from_secs(1)),
+        (Duration::from_millis(8000), 4)
+    );
+    assert_eq!(
+        config.next_failure(3, Duration::from_secs(60)),
+        (Duration::from_millis(1000), 1)
+    );
+}
+
+#[tokio::test]
+async fn create_validates_function_and_args() {
+    let f = Fixture::new(SchedulerConfig::default());
+    assert!(matches!(
+        f.scheduler.create_deployment("d", "f", vec![vec![]]),
+        Err(SchedulerError::UnknownFunction(_))
+    ));
+    let (_w, _rx) = f.worker(2, vec![sig("f", vec![ArgType::Int64])]);
+    assert!(matches!(
+        f.scheduler.create_deployment("", "f", vec![]),
+        Err(SchedulerError::EmptyDeploymentName)
+    ));
+    assert!(matches!(
+        f.scheduler.create_deployment("d", "f", vec![]),
+        Err(SchedulerError::NoTasks(_))
+    ));
+    assert!(matches!(
+        f.scheduler
+            .create_deployment("d", "f", vec![vec![ScalarValue::Bool(true)]]),
+        Err(SchedulerError::ArgTypeMismatch { task: 0, .. })
+    ));
+    f.scheduler
+        .create_deployment("d", "f", vec![vec![ScalarValue::Int64(1)]])
+        .unwrap();
+    assert!(matches!(
+        f.scheduler
+            .create_deployment("d", "f", vec![vec![ScalarValue::Int64(1)]]),
+        Err(SchedulerError::DeploymentExists(_))
+    ));
+    let deployment = f.catalog.deployment("d").unwrap().unwrap();
+    assert_eq!(deployment.function, "f");
+    assert_eq!(
+        deployment.tasks[0].args,
+        vec![catalog::ScalarValue::Int64(1)]
+    );
+}
+
+#[tokio::test]
+async fn placement_prefers_least_loaded_then_lowest_id() {
+    let f = Fixture::new(SchedulerConfig::default());
+    let (a, mut rx_a) = f.worker(2, vec![sig("f", vec![])]);
+    let (b, mut rx_b) = f.worker(2, vec![sig("f", vec![])]);
+    let (_c, _rx_c) = f.worker(8, vec![sig("other", vec![])]);
+    let (low, high) = if a < b { (a, b) } else { (b, a) };
+
+    f.scheduler
+        .create_deployment("d", "f", vec![vec![]; 5])
+        .unwrap();
+    f.wait_for(|f| {
+        f.task_states("d")
+            .iter()
+            .filter(|s| **s == TaskState::Running)
+            .count()
+            == 4
+    })
+    .await;
+
+    let info = f.scheduler.deployment("d").unwrap();
+    // Tasks alternate between the two workers, starting with the lower id.
+    let workers: Vec<_> = info.tasks.iter().map(|t| t.worker).collect();
+    assert_eq!(
+        workers,
+        vec![Some(low), Some(high), Some(low), Some(high), None]
+    );
+    assert_eq!(info.tasks[4].state, TaskState::Pending);
+    for w in f.registry.workers() {
+        assert!(w.running_tasks <= w.max_tasks as usize);
+    }
+
+    // Capacity frees up when a task ends, and the pending task takes it.
+    let mut started = Vec::new();
+    for _ in 0..2 {
+        started.push(next_start(&mut rx_a).await);
+        started.push(next_start(&mut rx_b).await);
+    }
+    f.registry
+        .report_task_status(a, next_task_on(&f, a), Reported::Finished, None);
+    let placed = next_start(&mut rx_a).await;
+    assert_eq!(placed, info.tasks[4].task_id);
+    assert!(!started.contains(&placed));
+
+    // The catalog records task states and workers.
+    f.wait_for(|f| {
+        let d = f.catalog.deployment("d").unwrap().unwrap();
+        d.tasks
+            .iter()
+            .filter(|t| t.state == TaskState::Running && t.worker.is_some())
+            .count()
+            == 4
+            && d.tasks.iter().any(|t| t.state == TaskState::Finished)
+    })
+    .await;
+}
+
+fn next_task_on(f: &Fixture, worker: uuid::Uuid) -> uuid::Uuid {
+    f.scheduler
+        .deployment("d")
+        .unwrap()
+        .tasks
+        .iter()
+        .find(|t| t.worker == Some(worker))
+        .unwrap()
+        .task_id
+}
+
+#[tokio::test]
+async fn failed_task_restarts_with_backoff_and_finished_is_final() {
+    let f = Fixture::new(SchedulerConfig {
+        restart_backoff_base: Duration::from_millis(50),
+        restart_backoff_max: Duration::from_millis(400),
+    });
+    let mut events = f.scheduler.subscribe();
+    let (w, mut rx) = f.worker(1, vec![sig("f", vec![])]);
+    f.scheduler
+        .create_deployment("d", "f", vec![vec![]])
+        .unwrap();
+
+    let task = next_start(&mut rx).await;
+    let mut last = tokio::time::Instant::now();
+    let mut gaps = Vec::new();
+    for _ in 0..3 {
+        f.registry
+            .report_task_status(w, task, Reported::Failed, Some("boom".into()));
+        assert_eq!(next_start(&mut rx).await, task);
+        let now = tokio::time::Instant::now();
+        gaps.push(now - last);
+        last = now;
+    }
+    assert!(gaps[0] >= Duration::from_millis(50), "{gaps:?}");
+    assert!(gaps[1] >= Duration::from_millis(100), "{gaps:?}");
+    assert!(gaps[2] >= Duration::from_millis(200), "{gaps:?}");
+    assert_eq!(f.scheduler.deployment("d").unwrap().tasks[0].restarts, 3);
+
+    f.registry
+        .report_task_status(w, task, Reported::Finished, None);
+    f.wait_for(|f| f.task_states("d") == vec![TaskState::Finished])
+        .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(rx.try_recv().is_err(), "finished task was restarted");
+    assert_eq!(f.task_states("d"), vec![TaskState::Finished]);
+
+    let mut saw_failed = false;
+    while let Ok(event) = events.try_recv() {
+        if let TaskEvent::Stopped {
+            state: TaskState::Failed,
+            error,
+            ..
+        } = event
+        {
+            assert_eq!(error.as_deref(), Some("boom"));
+            saw_failed = true;
+        }
+    }
+    assert!(saw_failed);
+}
+
+#[tokio::test]
+async fn lost_worker_tasks_are_rescheduled_immediately() {
+    let f = Fixture::new(SchedulerConfig {
+        restart_backoff_base: Duration::from_secs(60),
+        restart_backoff_max: Duration::from_secs(60),
+    });
+    let mut events = f.scheduler.subscribe();
+    let (a, mut rx_a) = f.worker(4, vec![sig("f", vec![])]);
+    f.scheduler
+        .create_deployment("d", "f", vec![vec![]; 2])
+        .unwrap();
+    next_start(&mut rx_a).await;
+    next_start(&mut rx_a).await;
+
+    let (b, mut rx_b) = f.worker(4, vec![sig("f", vec![])]);
+    assert!(f.registry.remove(a));
+    next_start(&mut rx_b).await;
+    next_start(&mut rx_b).await;
+    f.wait_for(|f| {
+        f.scheduler
+            .deployment("d")
+            .unwrap()
+            .tasks
+            .iter()
+            .all(|t| t.worker == Some(b) && t.state == TaskState::Running)
+    })
+    .await;
+
+    let mut lost = 0;
+    while let Ok(event) = events.try_recv() {
+        if let TaskEvent::Stopped {
+            worker_id,
+            state: TaskState::Pending,
+            ..
+        } = event
+        {
+            assert_eq!(worker_id, a);
+            lost += 1;
+        }
+    }
+    assert_eq!(lost, 2);
+}
+
+#[tokio::test]
+async fn drop_stops_tasks_and_forgets_unused_signature() {
+    let f = Fixture::new(SchedulerConfig::default());
+    let (a, mut rx) = f.worker(4, vec![sig("f", vec![ArgType::Int64])]);
+    f.scheduler
+        .create_deployment("d", "f", vec![vec![ScalarValue::Int64(1)]])
+        .unwrap();
+    let task = next_start(&mut rx).await;
+
+    // The deployment keeps the signature after the only worker leaves.
+    assert!(f.registry.remove(a));
+    assert!(f.catalog.function("f").unwrap().is_some());
+    let (tx, _rx2) = mpsc::unbounded_channel();
+    assert_eq!(
+        f.registry
+            .register(
+                "w2".into(),
+                4,
+                vec![sig("f", vec![ArgType::Utf8])],
+                tx,
+                CancellationToken::new()
+            )
+            .unwrap_err(),
+        RegistryError::SignatureConflict {
+            function: "f".into()
+        }
+    );
+
+    let (b, mut rx_b) = f.worker(4, vec![sig("f", vec![ArgType::Int64])]);
+    assert_eq!(next_start(&mut rx_b).await, task);
+    f.scheduler.drop_deployment("d").unwrap();
+    match rx_b.recv().await.unwrap().unwrap().msg {
+        Some(db_message::Msg::StopTask(s)) => assert_eq!(s.task_id, task.to_string()),
+        other => panic!("unexpected {other:?}"),
+    }
+    assert!(f.scheduler.deployment("d").is_none());
+    assert!(f.catalog.deployment("d").unwrap().is_none());
+    assert!(matches!(
+        f.scheduler.drop_deployment("d"),
+        Err(SchedulerError::DeploymentNotFound(_))
+    ));
+    // Still advertised by a connected worker.
+    assert!(f.catalog.function("f").unwrap().is_some());
+    assert!(f.registry.remove(b));
+    assert!(f.catalog.function("f").unwrap().is_none());
+    f.worker(4, vec![sig("f", vec![ArgType::Utf8])]);
+}
