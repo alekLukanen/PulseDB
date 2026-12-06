@@ -138,7 +138,44 @@ service PulseWorker {
 }
 
 // -----------------------------------------
+// PulseClient: client to node
 
-// service PulseClient {
+message ExecuteSqlRequest {
+  // One or more `;`-separated statements, run in order until the first error.
+  string sql = 1;
+}
 
-// }
+message ExecuteSqlResponse {
+  // Sent once before a result's batches.
+  message Schema {
+    // Arrow IPC stream bytes holding only a schema.
+    bytes ipc = 1;
+  }
+
+  message Batch {
+    // Arrow IPC stream bytes holding one record batch.
+    bytes ipc = 1;
+  }
+
+  message Status {
+    string message = 1;
+  }
+
+  // The statement failed; no later statement of the request is run.
+  message Error {
+    string message = 1;
+  }
+
+  oneof msg {
+    Schema schema = 1;
+    Batch batch = 2;
+    Status status = 3;
+    Error error = 4;
+  }
+}
+
+service PulseClient {
+  // Runs the statements and streams their results. Cancelling the call cancels the running
+  // statement.
+  rpc ExecuteSql(ExecuteSqlRequest) returns (stream ExecuteSqlResponse);
+}

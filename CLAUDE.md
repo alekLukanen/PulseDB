@@ -22,6 +22,13 @@ The agreed v1 design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); follow 
   validating `PublishBatches` streams)
 - `src/pulse_db/exchange/` - per-deployment `Exchange` trait, `InMemoryExchange` (bounded
   blocking/lossy subscribers) and the `ExchangeRegistry` keyed by deployment name
+- `src/pulse_db/sql/` - statement dispatch for `ExecuteSql`: `parser.rs` (statement splitting and
+  the hand-written parser; only `show deployments` / `show tasks` so far) and `executor.rs`
+  (`SqlEngine`: runs statements in order, stops at the first error)
+- `src/pulse_db/rpc/v1/server/` - `worker.rs` serves `PulseWorker`, `client.rs` serves
+  `PulseClient.ExecuteSql` (streams schema/batch Arrow IPC bytes, status and error messages)
+- `src/pulse_client/` - async client library (`connect(addr)`, `execute(sql)` returning a result stream)
+- `src/bin/pulse_cli.rs` - CLI (`--address`, plus `--sql-file` or a REPL)
 - `src/pulse_worker/` - client worker (`worker/session.rs` runs one `WorkerSession`)
 - `tests/` - end-to-end tests with an in-process node and workers (harness in `tests/common/`)
 - `src/pkg/` - tokio helpers, Arrow IPC helpers (`arrow_ipc`), shared test utilities (`test_utils`)
@@ -57,6 +64,9 @@ cargo run --bin main -- --config-file examples/config/db_worker_config.json
 cargo run --example pulse_worker -- --config-file examples/config/pulse_worker_config.json
 ```
 
+Run SQL against it with `cargo run --bin pulse_cli -- --address http://127.0.0.1:7001 --sql-file <file>`
+(omit `--sql-file` for a REPL; a statement runs once a line ends with `;`).
+
 The db worker listens on `0.0.0.0:7001`; the client connects to `http://127.0.0.1:7001`. Config is JSON
 with `log_level` (`DEBUG|INFO|WARN|ERROR`) and `server_address`. The db worker also takes `data_dir`,
 `heartbeat_interval_ms` (default 5000), `heartbeat_missed_limit` (default 3),
@@ -71,4 +81,4 @@ exponential backoff (1s doubling, capped at 30s); a rejected registration ends `
 - Errors use `thiserror` enums.
 - Async uses tokio, with a `CancellationToken` for shutdown.
 - Logging uses `tracing`.
-- CLI uses `clap` derive with a `--config-file` argument.
+- CLI uses `clap` derive with a `--config-file` argument (`pulse_cli` takes `--address` instead).
