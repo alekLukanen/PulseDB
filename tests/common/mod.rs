@@ -1,15 +1,24 @@
 //! Shared harness for end-to-end tests: an in-process node and workers.
+//!
+//! [`Harness`] starts a node, `N` workers with the standard [`functions`] registered and a
+//! `pulse_client`, and [`Harness::shutdown`] stops them through their `CancellationToken`s.
+//! [`TestDb`] and [`TestWorker`] start the pieces on their own for tests that need custom
+//! functions or settings.
 
 #![allow(dead_code)]
 
+pub mod functions;
+
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use pulse::pkg::test_utils::{free_port, TestContext};
+use pulse::pkg::test_utils::TestContext;
+use pulse::pulse_client::{connect, ClientError, PulseClient, SqlResult};
 use pulse::pulse_db::catalog::Catalog;
 use pulse::pulse_db::db::worker::config::{LogLevel as DbLogLevel, WorkerConfig as DbConfig};
 use pulse::pulse_db::db::worker::instance::Worker as Db;
@@ -75,10 +84,15 @@ impl TestDb {
         restart_backoff_max_ms: u64,
     ) -> Self {
         let ctx = TestContext::new();
-        let port = free_port();
+        // Bind port 0 and hand the listener to the node, so parallel tests never race for a
+        // port between probing it and binding it.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind node listener");
+        let addr = listener.local_addr().expect("node listener address");
         let db = Db::new(DbConfig {
             log_level: DbLogLevel::INFO,
-            server_address: format!("127.0.0.1:{port}"),
+            server_address: addr.to_string(),
             data_dir: ctx.temp_dir().to_string_lossy().into_owned(),
             heartbeat_interval_ms,
             heartbeat_missed_limit,
@@ -93,26 +107,24 @@ impl TestDb {
         let ct = CancellationToken::new();
         let run_ct = ct.clone();
         let handle = tokio::spawn(async move {
-            db.run(run_ct).await.expect("db run");
+            db.run_with_listener(listener, run_ct)
+                .await
+                .expect("db run");
         });
-        wait_until_async(
-            || async move {
-                tokio::net::TcpStream::connect(("127.0.0.1", port))
-                    .await
-                    .is_ok()
-            },
-            TIMEOUT,
-        )
-        .await;
         Self {
             registry,
             scheduler,
             catalog,
-            url: format!("http://127.0.0.1:{port}"),
+            url: format!("http://{addr}"),
             ct,
             handle,
             _ctx: ctx,
         }
+    }
+
+    /// The node's temp data dir, removed when the `TestDb` is dropped.
+    pub fn data_dir(&self) -> PathBuf {
+        self._ctx.temp_dir().to_path_buf()
     }
 
     pub async fn stop(self) {
@@ -204,4 +216,128 @@ pub async fn next_status(
     })
     .await
     .expect("task status within timeout")
+}
+
+/// Settings for [`Harness::start_with`].
+#[derive(Debug, Clone)]
+pub struct HarnessConfig {
+    /// Number of workers, named `worker-0`..`worker-{n-1}`.
+    pub workers: usize,
+    pub heartbeat_interval_ms: u64,
+    pub heartbeat_missed_limit: u32,
+    pub restart_backoff_base_ms: u64,
+    pub restart_backoff_max_ms: u64,
+    pub max_tasks: u32,
+    pub task_stop_grace_ms: u64,
+}
+
+impl Default for HarnessConfig {
+    fn default() -> Self {
+        Self {
+            workers: 1,
+            heartbeat_interval_ms: 50,
+            heartbeat_missed_limit: 3,
+            restart_backoff_base_ms: 1000,
+            restart_backoff_max_ms: 60000,
+            max_tasks: 8,
+            task_stop_grace_ms: 1000,
+        }
+    }
+}
+
+/// A node, connected workers running the standard [`functions`] and a client.
+pub struct Harness {
+    pub db: TestDb,
+    pub workers: Vec<TestWorker>,
+    /// Ids of `workers`, in the same order.
+    pub worker_ids: Vec<uuid::Uuid>,
+    pub client: PulseClient,
+}
+
+impl Harness {
+    /// Starts a node and `workers` workers with default settings.
+    pub async fn start(workers: usize) -> Self {
+        Self::start_with(HarnessConfig {
+            workers,
+            ..HarnessConfig::default()
+        })
+        .await
+    }
+
+    /// Starts a node and the workers, and waits until every worker is connected.
+    pub async fn start_with(config: HarnessConfig) -> Self {
+        let db = TestDb::start_with_backoff(
+            config.heartbeat_interval_ms,
+            config.heartbeat_missed_limit,
+            config.restart_backoff_base_ms,
+            config.restart_backoff_max_ms,
+        )
+        .await;
+        let workers: Vec<TestWorker> = (0..config.workers)
+            .map(|i| {
+                TestWorker::start_with_max_tasks(
+                    &db.url,
+                    &Self::worker_name(i),
+                    functions::all(),
+                    config.task_stop_grace_ms,
+                    config.max_tasks,
+                )
+            })
+            .collect();
+        let mut worker_ids = Vec::with_capacity(workers.len());
+        for i in 0..workers.len() {
+            worker_ids.push(wait_for_worker(&db.registry, &Self::worker_name(i)).await);
+        }
+        let client = connect(db.url.clone()).await.expect("connect client");
+        Self {
+            db,
+            workers,
+            worker_ids,
+            client,
+        }
+    }
+
+    /// Name of the `i`th worker.
+    pub fn worker_name(i: usize) -> String {
+        format!("worker-{i}")
+    }
+
+    /// Runs `sql` and returns every result; panics on an error.
+    pub async fn sql(&self, sql: &str) -> Vec<SqlResult> {
+        self.try_sql(sql)
+            .await
+            .unwrap_or_else(|e| panic!("sql {sql:?} failed: {e}"))
+    }
+
+    /// Runs `sql` and returns every result, or the first error.
+    pub async fn try_sql(&self, sql: &str) -> Result<Vec<SqlResult>, ClientError> {
+        self.client.execute(sql).await?.collect_all().await
+    }
+
+    /// Cancels the workers, then the node, and waits for each to stop. Panics if one fails
+    /// or does not stop within [`TIMEOUT`]. The node's data dir is removed afterwards.
+    pub async fn shutdown(self) {
+        let Harness { db, workers, .. } = self;
+        for worker in &workers {
+            worker.ct.cancel();
+        }
+        for (i, worker) in workers.into_iter().enumerate() {
+            let result = tokio::time::timeout(TIMEOUT, worker.handle)
+                .await
+                .unwrap_or_else(|_| panic!("worker {i} did not stop within {TIMEOUT:?}"))
+                .unwrap_or_else(|e| panic!("worker {i} panicked: {e}"));
+            if let Err(e) = result {
+                panic!("worker {i} failed: {e}");
+            }
+        }
+        let TestDb {
+            ct, handle, _ctx, ..
+        } = db;
+        ct.cancel();
+        tokio::time::timeout(TIMEOUT, handle)
+            .await
+            .unwrap_or_else(|_| panic!("node did not stop within {TIMEOUT:?}"))
+            .unwrap_or_else(|e| panic!("node panicked: {e}"));
+        drop(_ctx);
+    }
 }

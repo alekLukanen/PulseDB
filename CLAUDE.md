@@ -30,7 +30,9 @@ The agreed v1 design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); follow 
 - `src/pulse_client/` - async client library (`connect(addr)`, `execute(sql)` returning a result stream)
 - `src/bin/pulse_cli.rs` - CLI (`--address`, plus `--sql-file` or a REPL)
 - `src/pulse_worker/` - client worker (`worker/session.rs` runs one `WorkerSession`)
-- `tests/` - end-to-end tests with an in-process node and workers (harness in `tests/common/`)
+- `tests/` - end-to-end tests with an in-process node and workers (harness in `tests/common/`:
+  `Harness` starts a node, N workers with the standard test functions in `functions.rs` and a
+  `pulse_client`; `wait_until` polls instead of sleeping)
 - `src/pkg/` - tokio helpers, Arrow IPC helpers (`arrow_ipc`), shared test utilities (`test_utils`)
 - `proto/v1/pulse.proto` - gRPC service definition
 - `build.rs` - proto codegen
