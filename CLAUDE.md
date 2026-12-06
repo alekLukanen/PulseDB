@@ -41,7 +41,10 @@ The agreed v1 design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); follow 
   `live_tail.rs` provides the `deploy.<name>` source (a lossy exchange subscription) that
   `SqlEngine` uses for live-tail `select`s, ending with a `Status` if batches were dropped;
   `table_source.rs` provides the table source for snapshot `select`s (the commit list is taken
-  when the query starts and read one commit at a time through `TableStorage`)
+  when the query starts and read one commit at a time through `TableStorage`);
+  `batch.rs` has the `batch(source, n, 'interval')` windowing operator (`Windower` over any
+  planner `BatchSource`, yielding `Window`s) and `BatchArgs` argument checking
+  (`parser::parse_sql` accepts `10_000`-style numbers)
 - `src/pulse_db/rpc/v1/server/` - `worker.rs` serves `PulseWorker`, `client.rs` serves
   `PulseClient.ExecuteSql` (streams schema/batch Arrow IPC bytes, status and error messages)
 - `src/pulse_client/` - async client library (`connect(addr)`, `execute(sql)` returning a result stream)

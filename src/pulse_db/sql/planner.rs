@@ -50,13 +50,29 @@ pub trait BatchSource: Send {
     /// The schema of every batch the source yields.
     fn schema(&self) -> SchemaRef;
 
-    /// The next batch, or `None` once the source is exhausted.
+    /// The next batch, or `None` once the source is exhausted. Should be cancel safe: the
+    /// `batch()` windower (`sql::batch::Windower`) drops a pending call when a window's
+    /// interval elapses, and no batch may be lost by doing so.
     fn next_batch(&mut self) -> BoxFuture<'_, Result<Option<RecordBatch>, PlanError>>;
 
     /// Batches the source skipped so far because its consumer was slow (lossy deployment
     /// streams); 0 for sources that never drop.
     fn dropped_batches(&self) -> u64 {
         0
+    }
+}
+
+impl<S: BatchSource + ?Sized> BatchSource for Box<S> {
+    fn schema(&self) -> SchemaRef {
+        (**self).schema()
+    }
+
+    fn next_batch(&mut self) -> BoxFuture<'_, Result<Option<RecordBatch>, PlanError>> {
+        (**self).next_batch()
+    }
+
+    fn dropped_batches(&self) -> u64 {
+        (**self).dropped_batches()
     }
 }
 

@@ -1,5 +1,6 @@
 //! SQL statement dispatch (see `docs/ARCHITECTURE.md` §10).
 
+pub mod batch;
 pub mod deploy;
 pub mod executor;
 pub mod expr;
@@ -9,6 +10,7 @@ pub mod planner;
 pub mod projection;
 pub mod table_source;
 
+pub use batch::{BatchArgError, BatchArgs, ChannelSource, SubscriberSource, Window, Windower};
 pub use deploy::{DeployError, DeploymentDropHook, NoDependents};
 pub use executor::{SqlEngine, SqlError, SqlOutput};
 pub use expr::{evaluate, EvalContext, ExprError};
@@ -19,6 +21,8 @@ pub use planner::{
 pub use projection::{filter_batch, filter_mask, Projection};
 pub use table_source::{TableSource, TableSources};
 
+#[cfg(test)]
+mod test_batch;
 #[cfg(test)]
 mod test_deploy;
 #[cfg(test)]
