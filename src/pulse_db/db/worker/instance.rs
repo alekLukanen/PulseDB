@@ -1,8 +1,9 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
-use tonic::transport::Server;
+use tonic::transport::{server::TcpIncoming, Server};
 use tracing::info;
 
 use crate::{
@@ -33,6 +34,11 @@ pub enum WorkerError {
     TransportError(#[from] tonic::transport::Error),
     #[error("catalog error: {0}")]
     CatalogError(#[from] CatalogError),
+    #[error("failed to bind {addr}: {source}")]
+    BindError {
+        addr: SocketAddr,
+        source: std::io::Error,
+    },
 }
 
 pub struct Worker {
@@ -81,10 +87,29 @@ impl Worker {
         &self.registry
     }
 
+    /// Binds `config.server_address` and serves until `ct` is cancelled (or Ctrl-C).
     pub async fn run(&self, ct: CancellationToken) -> Result<(), WorkerError> {
         tokio_helpers::cancel_on_ctrl_c(ct.clone());
 
         let addr: SocketAddr = self.config.server_address.parse()?;
+        let listener = TcpListener::bind(addr)
+            .await
+            .map_err(|source| WorkerError::BindError { addr, source })?;
+        self.serve(listener, ct).await
+    }
+
+    /// Serves on an already bound `listener` until `ct` is cancelled, ignoring
+    /// `config.server_address`. Lets tests bind port 0 and keep the port without a race.
+    pub async fn run_with_listener(
+        &self,
+        listener: TcpListener,
+        ct: CancellationToken,
+    ) -> Result<(), WorkerError> {
+        self.serve(listener, ct).await
+    }
+
+    async fn serve(&self, listener: TcpListener, ct: CancellationToken) -> Result<(), WorkerError> {
+        let addr = listener.local_addr().ok();
 
         let pulse_worker = PulseWorkerServer::new(PulseWorkerService::new(
             self.registry.clone(),
@@ -108,12 +133,15 @@ impl Worker {
         let run_ct = scheduler_ct.clone();
         let scheduler_handle = tokio::spawn(async move { scheduler.run(run_ct).await });
 
-        info!("rpc server listening on {}", addr);
+        match addr {
+            Some(addr) => info!("rpc server listening on {}", addr),
+            None => info!("rpc server listening"),
+        }
 
         let served = Server::builder()
             .add_service(pulse_worker)
             .add_service(pulse_client)
-            .serve_with_shutdown(addr, ct.cancelled())
+            .serve_with_incoming_shutdown(TcpIncoming::from(listener), ct.cancelled())
             .await;
 
         scheduler_ct.cancel();
