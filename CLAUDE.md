@@ -90,6 +90,14 @@ Stable Rust toolchain (verified with 1.92; no `rust-toolchain` file) and `protoc
   (prost output is not rustfmt-clean; the next build rewrites it). Do not commit formatting changes to it.
 - `cargo clippy --all-targets` - builds with a few existing warnings (`len_zero`, `println!("")`), no errors
 
+## Background shells
+
+- Run at most one background shell at a time. Wait for it to finish (or stop it) before starting
+  another.
+- Never run a command in an unbounded loop (e.g. `while true; do cargo test ...; done`, `until`
+  without an attempt limit, `watch`). To check for flakiness, use a fixed count
+  (`for i in $(seq 1 10); do ...; done`) and stop on the first failure.
+
 ## Running
 
 Start the db worker, then the example client in a second terminal:
