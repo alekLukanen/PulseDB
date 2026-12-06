@@ -195,6 +195,22 @@ impl SqlEngine {
                 let status = format!("dropped deployment {name}");
                 return send(out, ct, SqlOutput::Status(status)).await;
             }
+            Statement::DropTable { name } => {
+                let stopped = self.drop_table(&name).await?;
+                let status = match stopped.len() {
+                    0 => format!("dropped table {name}"),
+                    _ => format!(
+                        "dropped table {name} (stopped streaming queries {})",
+                        stopped.join(", ")
+                    ),
+                };
+                return send(out, ct, SqlOutput::Status(status)).await;
+            }
+            Statement::DropQuery { id } => {
+                self.queries.drop_query(&id).await?;
+                let status = format!("dropped streaming query {id}");
+                return send(out, ct, SqlOutput::Status(status)).await;
+            }
             Statement::Select(query) => return self.select(&query, out, ct).await,
             Statement::Insert {
                 deployment,
@@ -398,6 +414,21 @@ impl SqlEngine {
         self.scheduler.drop_deployment(name)?;
         self.drop_hook.deployment_dropped(name);
         Ok(())
+    }
+
+    /// `drop table name`: stops the streaming queries writing to or reading from the table
+    /// (waiting for any commit in flight), removes the table from the catalog and deletes its
+    /// files. Returns the ids of the stopped queries. Errors if the table does not exist.
+    async fn drop_table(&self, name: &str) -> Result<Vec<String>, SqlError> {
+        if self.catalog.table(name)?.is_none() {
+            return Err(CatalogError::TableNotFound(name.to_string()).into());
+        }
+        let stopped = self
+            .queries
+            .stop_queries_of(&QueryEndpoint::Table(name.to_string()))
+            .await?;
+        self.storage.drop_table(name).await?;
+        Ok(stopped)
     }
 
     /// Deployments known to the scheduler, plus those only in the catalog (created by an

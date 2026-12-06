@@ -36,7 +36,7 @@ The agreed v1 design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); follow 
   columns cannot use those names); `drop_table` removes the table from the catalog and deletes its directory
 - `src/pulse_db/sql/` - statement dispatch for `ExecuteSql`: `parser.rs` (statement splitting and
   the hand-written parser: `show deployments|tasks|tables|queries`, `deploy f(args) as name`,
-  `drop deploy name`, `insert into deploy.<name> [(cols)] values ...` (other insert sources,
+  `drop deploy name`, `drop table t`, `drop query <id>`, `insert into deploy.<name> [(cols)] values ...` (other insert sources,
   such as `select`, are rejected naming the source) and `create table t as (select ...)`, with
   args, values and queries parsed by sqlparser; `select` is parsed by sqlparser), `insert.rs`
   (builds the one batch of an `insert ... values` against the function's `input_schema`: columns
@@ -61,7 +61,10 @@ The agreed v1 design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); follow 
   (`WindowSource` yields one batch per window); `streaming.rs` has `StreamingQueries`, which
   runs persisted streaming queries as tokio tasks (`create table ... as`: blocking
   subscription, one commit per window; runtime state for `show queries`) and is the
-  `DeploymentDropHook` that stops and removes a dropped deployment's queries
+  `DeploymentDropHook` that stops and removes a dropped deployment's queries; `drop table`
+  (`stop_queries_of` the table, then `TableStorage::drop_table`) and `drop query`
+  (`drop_query`) stop queries generically by the endpoints recorded in the catalog, waiting
+  for their tasks to end
 - `src/pulse_db/rpc/v1/server/` - `worker.rs` serves `PulseWorker`, `client.rs` serves
   `PulseClient.ExecuteSql` (streams schema/batch Arrow IPC bytes, status and error messages)
 - `src/pulse_client/` - async client library (`connect(addr)`, `execute(sql)` returning a result stream)

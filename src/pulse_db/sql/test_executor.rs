@@ -456,3 +456,98 @@ async fn create_table_as_errors_create_nothing() {
         0
     );
 }
+
+/// Creates `create table t as ...` over deployment `c` and returns the query's id.
+async fn create_t(fx: &Fixture) -> String {
+    let (_, res) = fx
+        .run("create table t as (select n from batch(deploy.c, 2, '1 hour'))")
+        .await;
+    res.unwrap();
+    fx.catalog
+        .snapshot()
+        .unwrap()
+        .queries
+        .into_keys()
+        .next()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn drop_query_stops_the_query_and_keeps_its_table() {
+    let fx = Fixture::new();
+    fx.deploy_counter();
+    let id = create_t(&fx).await;
+    let exchange = fx.scheduler.exchanges().get("c").unwrap();
+    exchange.publish(int64_batch("n", &[1, 2])).await.unwrap();
+    wait_for(|| fx.catalog.table("t").unwrap().unwrap().commits.len() == 1).await;
+
+    let (out, res) = fx.run(&format!("drop query {}", id.to_uppercase())).await;
+    res.unwrap();
+    assert_eq!(
+        out,
+        vec![SqlOutput::Status(format!("dropped streaming query {id}"))]
+    );
+    assert!(fx.catalog.snapshot().unwrap().queries.is_empty());
+    assert_eq!(
+        fx.engine.streaming_queries().state(&id),
+        QueryState::Stopped
+    );
+    // The subscription is released at once: the query's task has ended.
+    assert_eq!(exchange.subscriber_count(), 0);
+    let table = fx.catalog.table("t").unwrap().unwrap();
+    assert_eq!(table.commits.len(), 1);
+    assert_eq!(fx.storage.read_table("t").await.unwrap()[0].num_rows(), 2);
+
+    let (out, res) = fx.run(&format!("drop query {id}")).await;
+    assert!(out.is_empty());
+    assert_eq!(
+        res.unwrap_err().to_string(),
+        format!("catalog error: streaming query '{id}' not found")
+    );
+}
+
+#[tokio::test]
+async fn drop_table_stops_its_queries_and_deletes_the_table() {
+    let fx = Fixture::new();
+    fx.deploy_counter();
+    let id = create_t(&fx).await;
+    let exchange = fx.scheduler.exchanges().get("c").unwrap();
+    exchange.publish(int64_batch("n", &[1, 2])).await.unwrap();
+    wait_for(|| fx.catalog.table("t").unwrap().unwrap().commits.len() == 1).await;
+    let dir = fx.catalog.data_dir().join("tables/t");
+    assert!(dir.exists());
+
+    let (out, res) = fx.run("drop table T").await;
+    res.unwrap();
+    assert_eq!(
+        out,
+        vec![SqlOutput::Status(format!(
+            "dropped table t (stopped streaming queries {id})"
+        ))]
+    );
+    let state = fx.catalog.snapshot().unwrap();
+    assert!(state.tables.is_empty());
+    assert!(state.queries.is_empty());
+    assert_eq!(
+        fx.engine.streaming_queries().state(&id),
+        QueryState::Stopped
+    );
+    assert_eq!(exchange.subscriber_count(), 0);
+    assert!(!dir.exists());
+    // The deployment is untouched.
+    assert!(fx.scheduler.deployment("c").is_some());
+
+    // A table without queries is dropped too; unknown tables error.
+    fx.storage
+        .create_table("plain", Arc::new(Schema::empty()), false)
+        .unwrap();
+    let (out, res) = fx.run("drop table plain").await;
+    res.unwrap();
+    assert_eq!(out, vec![SqlOutput::Status("dropped table plain".into())]);
+    let (out, res) = fx.run("drop table t").await;
+    assert!(out.is_empty());
+    assert_eq!(
+        res.unwrap_err().to_string(),
+        "catalog error: table 't' not found"
+    );
+}
