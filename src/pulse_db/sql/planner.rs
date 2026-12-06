@@ -52,6 +52,12 @@ pub trait BatchSource: Send {
 
     /// The next batch, or `None` once the source is exhausted.
     fn next_batch(&mut self) -> BoxFuture<'_, Result<Option<RecordBatch>, PlanError>>;
+
+    /// Batches the source skipped so far because its consumer was slow (lossy deployment
+    /// streams); 0 for sources that never drop.
+    fn dropped_batches(&self) -> u64 {
+        0
+    }
 }
 
 /// The `from` relation of a query.
@@ -189,6 +195,12 @@ impl SelectPipeline {
     /// The `limit`, if any, still left to produce.
     pub fn remaining(&self) -> Option<u64> {
         self.remaining
+    }
+
+    /// Batches the source dropped so far because the query was slow; see
+    /// [`BatchSource::dropped_batches`].
+    pub fn dropped_batches(&self) -> u64 {
+        self.source.dropped_batches()
     }
 
     /// Replaces the fixed context given to [`plan_select`] with one taken from `context` for

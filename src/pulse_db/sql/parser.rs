@@ -1,7 +1,7 @@
 //! Statement splitting and the small hand-written parser for statements sqlparser does not
 //! handle (see `docs/ARCHITECTURE.md` §10.1).
 
-use sqlparser::ast::{Expr, Ident};
+use sqlparser::ast::{Expr, Ident, Query};
 use sqlparser::dialect::GenericDialect;
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError};
@@ -47,6 +47,8 @@ pub enum Statement {
     },
     /// `drop deploy <name>`
     DropDeploy { name: String },
+    /// `select ...`, parsed by sqlparser; the planner checks it against the v1 subset.
+    Select(Box<Query>),
 }
 
 /// Splits `sql` into its `;`-separated statements, trimmed. Semicolons inside quoted strings,
@@ -134,6 +136,7 @@ pub fn parse_statement(sql: &str) -> Result<Statement, ParseError> {
         ["drop", "deploy", ..] => parse_drop_deploy(sql),
         ["show", "deployments"] => Ok(Statement::ShowDeployments),
         ["show", "tasks"] => Ok(Statement::ShowTasks),
+        [first, ..] if first.starts_with("select") => parse_select(sql),
         _ => Err(ParseError::Unsupported(sql.to_string())),
     }
 }
@@ -160,6 +163,16 @@ fn parse_deploy(sql: &str) -> Result<Statement, ParseError> {
         args,
         name,
     })
+}
+
+/// `select ...`: one sqlparser query.
+fn parse_select(sql: &str) -> Result<Statement, ParseError> {
+    let dialect = GenericDialect {};
+    let mut statements = Parser::parse_sql(&dialect, sql)?;
+    match (statements.pop(), statements.is_empty()) {
+        (Some(sqlparser::ast::Statement::Query(query)), true) => Ok(Statement::Select(query)),
+        _ => Err(ParseError::Unsupported(sql.to_string())),
+    }
 }
 
 /// `drop deploy <name>`

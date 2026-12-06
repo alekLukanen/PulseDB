@@ -73,7 +73,6 @@ fn parses_show_statements_case_insensitively() {
 #[test]
 fn other_statements_are_unsupported() {
     for sql in [
-        "select 1",
         "show",
         "show tables",
         "show tasks extra",
@@ -89,6 +88,23 @@ fn other_statements_are_unsupported() {
         ParseError::Unsupported("select 1".into()).to_string(),
         "unsupported statement: select 1"
     );
+}
+
+#[test]
+fn parses_select_with_sqlparser() {
+    let Statement::Select(query) =
+        parse_statement("SELECT n FROM deploy.c WHERE n > 1 LIMIT 5").unwrap()
+    else {
+        panic!("expected a select");
+    };
+    assert_eq!(
+        query.to_string(),
+        "SELECT n FROM deploy.c WHERE n > 1 LIMIT 5"
+    );
+    assert!(matches!(
+        parse_statement("select * from"),
+        Err(ParseError::Syntax(_))
+    ));
 }
 
 #[test]

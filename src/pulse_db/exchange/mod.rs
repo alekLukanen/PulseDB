@@ -45,6 +45,9 @@ pub trait Exchange: Send + Sync {
     fn close(&self);
 
     fn is_closed(&self) -> bool;
+
+    /// Number of current subscribers.
+    fn subscriber_count(&self) -> usize;
 }
 
 /// One subscription to an [`Exchange`].

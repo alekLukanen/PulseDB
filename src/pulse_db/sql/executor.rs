@@ -12,10 +12,13 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::pulse_db::catalog::{Catalog, CatalogError, TaskState};
+use crate::pulse_db::catalog::{Catalog, CatalogError, Clock, SystemClock, TaskState};
 use crate::pulse_db::scheduler::task_scheduler::{SchedulerError, TaskScheduler};
 use crate::pulse_db::sql::deploy::{convert_args, DeployError, DeploymentDropHook, NoDependents};
+use crate::pulse_db::sql::expr::EvalContext;
+use crate::pulse_db::sql::live_tail::DeploymentSources;
 use crate::pulse_db::sql::parser::{parse_statement, split_statements, ParseError, Statement};
+use crate::pulse_db::sql::planner::{plan_select, PlanError, SourceRegistry};
 
 /// One item of a statement's result.
 #[derive(Debug, Clone, PartialEq)]
@@ -38,6 +41,8 @@ pub enum SqlError {
     Scheduler(#[from] SchedulerError),
     #[error("{0}")]
     Deploy(#[from] DeployError),
+    #[error("{0}")]
+    Plan(#[from] PlanError),
     #[error("statement cancelled")]
     Cancelled,
     #[error("result receiver closed")]
@@ -50,16 +55,29 @@ pub struct SqlEngine {
     scheduler: TaskScheduler,
     catalog: Arc<Catalog>,
     drop_hook: Arc<dyn DeploymentDropHook>,
+    sources: SourceRegistry,
+    clock: Arc<dyn Clock>,
 }
 
 impl SqlEngine {
     /// An engine whose `drop deploy` hook is [`NoDependents`].
+    /// `select` queries can read `deploy.<name>` (live tails).
     pub fn new(scheduler: TaskScheduler, catalog: Arc<Catalog>) -> Self {
+        let sources = SourceRegistry::new()
+            .with_deployments(Arc::new(DeploymentSources::new(scheduler.clone())));
         Self {
             scheduler,
             catalog,
             drop_hook: Arc::new(NoDependents),
+            sources,
+            clock: Arc::new(SystemClock),
         }
+    }
+
+    /// Replaces the clock `now()` is read from (the system clock by default).
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Replaces the hook `drop deploy` calls to stop dependent streaming queries.
@@ -110,10 +128,49 @@ impl SqlEngine {
                 let status = format!("dropped deployment {name}");
                 return send(out, ct, SqlOutput::Status(status)).await;
             }
+            Statement::Select(query) => return self.select(&query, out, ct).await,
         };
         send(out, ct, SqlOutput::Schema(batch.schema())).await?;
         if batch.num_rows() > 0 {
             send(out, ct, SqlOutput::Batch(batch)).await?;
+        }
+        Ok(())
+    }
+
+    /// `select ... from <source> [where ...] [limit n]`. For `deploy.<name>` this is a live
+    /// tail: it streams rows until the limit is reached, `ct` is cancelled or the deployment is
+    /// dropped, with `now()` evaluated once per incoming batch. If batches were dropped because
+    /// the consumer was slow, the result ends with a `Status` reporting how many. The source
+    /// (the exchange subscription) is released whenever this returns.
+    async fn select(
+        &self,
+        query: &sqlparser::ast::Query,
+        out: &mpsc::Sender<SqlOutput>,
+        ct: &CancellationToken,
+    ) -> Result<(), SqlError> {
+        let ctx = EvalContext::new(self.clock.now_micros());
+        let planned = tokio::select! {
+            _ = ct.cancelled() => return Err(SqlError::Cancelled),
+            planned = plan_select(query, &self.sources, ctx) => planned?,
+        };
+        let clock = self.clock.clone();
+        let mut pipeline =
+            planned.with_context_fn(Box::new(move || EvalContext::new(clock.now_micros())));
+        send(out, ct, SqlOutput::Schema(pipeline.schema().clone())).await?;
+        loop {
+            let batch = tokio::select! {
+                _ = ct.cancelled() => return Err(SqlError::Cancelled),
+                batch = pipeline.next_batch() => batch?,
+            };
+            let Some(batch) = batch else {
+                break;
+            };
+            send(out, ct, SqlOutput::Batch(batch)).await?;
+        }
+        let dropped = pipeline.dropped_batches();
+        if dropped > 0 {
+            let status = format!("{dropped} batch(es) dropped because the client was slow");
+            send(out, ct, SqlOutput::Status(status)).await?;
         }
         Ok(())
     }
