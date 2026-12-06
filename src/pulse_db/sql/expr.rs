@@ -5,7 +5,7 @@
 //! <https://github.com/alekLukanen/ChapterhouseDB>) and extended for the v1 subset: column refs
 //! (optionally qualified) and literals, `+ - * /`, comparisons, `and`/`or`/`not`,
 //! `is [not] null`, `interval '...'` literals and timestamp ± interval, `cast`, `lower`, `upper`
-//! and `now()`.
+//! `now()` and `query_start_ts()`.
 //!
 //! Every expression evaluates to an array with one value per input row. Nulls propagate (SQL
 //! three-valued logic for `and`/`or`), and type errors are returned as [`ExprError`]s.
@@ -26,6 +26,8 @@ use sqlparser::ast::{
     FunctionArgExpr, FunctionArguments, Ident, Interval, ObjectNamePart, UnaryOperator, Value,
 };
 use thiserror::Error;
+
+use crate::pulse_db::catalog::StreamingQuery;
 
 #[derive(Debug, Error)]
 pub enum ExprError {
@@ -49,11 +51,40 @@ pub struct EvalContext {
     /// The value of `now()`, in microseconds since the Unix epoch. It is set by the caller (once
     /// per window, batch or snapshot query) and never read from the clock here.
     pub now_micros: i64,
+    /// The value of `query_start_ts()`, in microseconds since the Unix epoch: the time the query
+    /// was created. It stays the same for the whole life of a query (for streaming queries it is
+    /// the catalog's `StreamingQuery::query_start_ts`).
+    pub query_start_micros: i64,
 }
 
 impl EvalContext {
+    /// The context of a query that starts at `now_micros`: `now()` and `query_start_ts()` are
+    /// both `now_micros`.
     pub fn new(now_micros: i64) -> Self {
-        Self { now_micros }
+        Self {
+            now_micros,
+            query_start_micros: now_micros,
+        }
+    }
+
+    /// The context of a persisted streaming query at `now_micros`, with `query_start_ts()` taken
+    /// from the catalog so it does not move when the query restarts.
+    pub fn for_streaming_query(query: &StreamingQuery, now_micros: i64) -> Self {
+        Self::new(now_micros).with_query_start(query.query_start_ts)
+    }
+
+    /// The same context with `query_start_ts()` set to `query_start_micros`.
+    pub fn with_query_start(self, query_start_micros: i64) -> Self {
+        Self {
+            query_start_micros,
+            ..self
+        }
+    }
+
+    /// The same query (same `query_start_ts()`) with `now()` moved to `now_micros`, for the next
+    /// unit of work.
+    pub fn with_now(self, now_micros: i64) -> Self {
+        Self { now_micros, ..self }
     }
 }
 
@@ -304,6 +335,10 @@ impl Evaluator<'_> {
                 TimestampMicrosecondArray::from_value(self.ctx.now_micros, self.rows())
                     .with_timezone("UTC"),
             )),
+            ("query_start_ts", []) => Ok(Arc::new(
+                TimestampMicrosecondArray::from_value(self.ctx.query_start_micros, self.rows())
+                    .with_timezone("UTC"),
+            )),
             ("lower" | "upper", [arg]) => {
                 let value = self.eval(arg)?;
                 let value = match value.data_type() {
@@ -325,7 +360,7 @@ impl Evaluator<'_> {
                 };
                 Ok(Arc::new(out))
             }
-            ("now" | "lower" | "upper", _) => Err(ExprError::Type(format!(
+            ("now" | "query_start_ts" | "lower" | "upper", _) => Err(ExprError::Type(format!(
                 "wrong number of arguments to {name}(): {}",
                 args.len()
             ))),

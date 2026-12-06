@@ -10,6 +10,7 @@ use arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use sqlparser::ast::{Expr, Ident, SelectItem, WildcardAdditionalOptions};
 
 use super::expr::{evaluate, resolve_column, EvalContext, ExprError};
+use crate::pulse_db::storage::hidden::{is_hidden, HIDDEN_METADATA_KEY};
 
 /// Evaluates `predicate` to a boolean mask with one value per row of `batch`. A null mask value
 /// means the predicate is unknown for that row.
@@ -48,8 +49,9 @@ pub struct Projection {
 }
 
 impl Projection {
-    /// Binds `items` to `input_schema`. `*` and `q.*` expand to every input column (the qualifier
-    /// is checked by the planner). Output names are the alias if given, else the column name for
+    /// Binds `items` to `input_schema`. `*` and `q.*` expand to every input column except the
+    /// hidden ones (`__commit_seq`, `__commit_ts`; the qualifier is checked by the planner).
+    /// Hidden columns can still be selected by name; in the output they are ordinary columns. Output names are the alias if given, else the column name for
     /// a column reference, else the expression's SQL text. Column references keep the input
     /// field (type, nullability, metadata); computed columns are nullable.
     pub fn new(items: &[SelectItem], input_schema: &SchemaRef) -> Result<Self, ExprError> {
@@ -69,7 +71,7 @@ impl Projection {
                 _ => None,
             };
             let field = match column {
-                Some(index) => input_schema.field(index).clone(),
+                Some(index) => unhidden(input_schema.field(index)),
                 None => {
                     let data_type = evaluate(&expr, &empty, &ctx)?.data_type().clone();
                     Field::new(expr.to_string(), data_type, true)
@@ -90,7 +92,7 @@ impl Projection {
                 SelectItem::ExprWithAlias { expr, alias } => add(expr.clone(), Some(alias))?,
                 SelectItem::Wildcard(options) | SelectItem::QualifiedWildcard(_, options) => {
                     check_wildcard_options(item, options)?;
-                    for field in input_schema.fields() {
+                    for field in input_schema.fields().iter().filter(|f| !is_hidden(f)) {
                         let ident = Ident::with_quote('"', field.name());
                         add(Expr::Identifier(ident), None)?;
                     }
@@ -128,6 +130,16 @@ impl Projection {
             &options,
         )?)
     }
+}
+
+/// `field` without the hidden-column marker.
+fn unhidden(field: &Field) -> Field {
+    if !is_hidden(field) {
+        return field.clone();
+    }
+    let mut metadata = field.metadata().clone();
+    metadata.remove(HIDDEN_METADATA_KEY);
+    field.clone().with_metadata(metadata)
 }
 
 /// Unquoted identifiers are case-insensitive and normalised to lowercase.
