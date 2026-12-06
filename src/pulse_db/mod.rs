@@ -1,4 +1,5 @@
 pub mod catalog;
 pub mod db;
+pub mod exchange;
 pub mod rpc;
 pub mod scheduler;

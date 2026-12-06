@@ -14,6 +14,8 @@ The agreed v1 design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); follow 
   catalog (`catalog`, persisted to `<data_dir>/catalog.json`)
 - `src/pulse_db/scheduler/` - worker registry: connected workers, their functions, liveness, and
   the API to send `StartTask`/`StopTask` and observe task status
+- `src/pulse_db/exchange/` - per-deployment `Exchange` trait, `InMemoryExchange` (bounded
+  blocking/lossy subscribers) and the `ExchangeRegistry` keyed by deployment name
 - `src/pulse_worker/` - client worker (`worker/session.rs` runs one `WorkerSession`)
 - `tests/` - end-to-end tests with an in-process node and workers (harness in `tests/common/`)
 - `src/pkg/` - tokio helpers, Arrow IPC helpers (`arrow_ipc`), shared test utilities (`test_utils`)
@@ -51,7 +53,8 @@ cargo run --example pulse_worker -- --config-file examples/config/pulse_worker_c
 
 The db worker listens on `0.0.0.0:7001`; the client connects to `http://127.0.0.1:7001`. Config is JSON
 with `log_level` (`DEBUG|INFO|WARN|ERROR`) and `server_address`. The db worker also takes `data_dir`,
-`heartbeat_interval_ms` (default 5000) and `heartbeat_missed_limit` (default 3); the client takes
+`heartbeat_interval_ms` (default 5000), `heartbeat_missed_limit` (default 3) and
+`exchange_subscriber_buffer_batches` (default 16); the client takes
 `name`, `max_tasks` (default 8) and `task_stop_grace_ms` (default 10000).
 Stop either with Ctrl-C. If the session drops, the client stops its tasks and reconnects with
 exponential backoff (1s doubling, capped at 30s); a rejected registration ends `Worker::run` with an error.

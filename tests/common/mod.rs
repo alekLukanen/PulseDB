@@ -67,6 +67,7 @@ impl TestDb {
             data_dir: "data".to_string(),
             heartbeat_interval_ms,
             heartbeat_missed_limit,
+            exchange_subscriber_buffer_batches: 16,
         });
         let registry = db.registry().clone();
         let ct = CancellationToken::new();

@@ -3,5 +3,6 @@
   "server_address": "0.0.0.0:7001",
   "data_dir": "data",
   "heartbeat_interval_ms": 5000,
-  "heartbeat_missed_limit": 3
+  "heartbeat_missed_limit": 3,
+  "exchange_subscriber_buffer_batches": 16
 }

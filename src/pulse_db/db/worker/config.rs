@@ -41,6 +41,8 @@ pub enum WorkerConfigError {
     HeartbeatIntervalIsZero,
     #[error("heartbeat_missed_limit must be greater than zero")]
     HeartbeatMissedLimitIsZero,
+    #[error("exchange_subscriber_buffer_batches must be greater than zero")]
+    ExchangeSubscriberBufferIsZero,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,6 +66,10 @@ pub struct WorkerConfig {
     /// Missed heartbeats before a worker is lost.
     #[serde(default = "default_heartbeat_missed_limit")]
     pub heartbeat_missed_limit: u32,
+
+    /// Per-subscriber exchange queue size, in batches.
+    #[serde(default = "default_exchange_subscriber_buffer_batches")]
+    pub exchange_subscriber_buffer_batches: usize,
 }
 
 fn default_heartbeat_interval_ms() -> u64 {
@@ -72,6 +78,10 @@ fn default_heartbeat_interval_ms() -> u64 {
 
 fn default_heartbeat_missed_limit() -> u32 {
     3
+}
+
+fn default_exchange_subscriber_buffer_batches() -> usize {
+    crate::pulse_db::exchange::DEFAULT_SUBSCRIBER_BUFFER_BATCHES
 }
 
 impl WorkerConfig {
@@ -94,6 +104,9 @@ impl WorkerConfig {
         }
         if self.heartbeat_missed_limit == 0 {
             return Err(WorkerConfigError::HeartbeatMissedLimitIsZero);
+        }
+        if self.exchange_subscriber_buffer_batches == 0 {
+            return Err(WorkerConfigError::ExchangeSubscriberBufferIsZero);
         }
         Ok(())
     }
