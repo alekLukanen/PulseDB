@@ -5,8 +5,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use arrow::datatypes::SchemaRef;
+use arrow::record_batch::RecordBatch;
 use thiserror::Error;
-use tokio::sync::{broadcast, Notify};
+use tokio::sync::{broadcast, mpsc, Notify};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -14,6 +15,7 @@ use uuid::Uuid;
 
 use crate::pulse_db::catalog::{self, Catalog, CatalogError, TaskState, TaskUpdate};
 use crate::pulse_db::exchange::{Exchange, ExchangeRegistry};
+use crate::pulse_db::input::{InputError, InputRouter, DEFAULT_TASK_INPUT_BUFFER_BATCHES};
 use crate::pulse_db::rpc::v1::convert::TaskState as ReportedState;
 use crate::pulse_db::scheduler::convert::{scalar_to_catalog, signature_from_catalog};
 use crate::pulse_db::scheduler::registry::{RegistryError, RegistryEvent, WorkerRegistry};
@@ -29,6 +31,8 @@ pub struct SchedulerConfig {
     pub restart_backoff_base: Duration,
     /// Cap on the restart delay. A task that runs this long resets its backoff.
     pub restart_backoff_max: Duration,
+    /// Size of each running task's input queue, in batches.
+    pub task_input_buffer_batches: usize,
 }
 
 impl Default for SchedulerConfig {
@@ -36,6 +40,7 @@ impl Default for SchedulerConfig {
         Self {
             restart_backoff_base: Duration::from_millis(1000),
             restart_backoff_max: Duration::from_millis(60000),
+            task_input_buffer_batches: DEFAULT_TASK_INPUT_BUFFER_BATCHES,
         }
     }
 }
@@ -87,6 +92,10 @@ pub enum SchedulerError {
     NoOutputSchema(String),
     #[error("deployment {0} has no exchange")]
     NoExchange(String),
+    #[error("function {0} has no input schema")]
+    NoInputSchema(String),
+    #[error(transparent)]
+    Input(#[from] InputError),
     #[error("catalog error: {0}")]
     Catalog(#[from] CatalogError),
 }
@@ -100,6 +109,17 @@ pub struct TaskOutput {
     pub exchange: Arc<dyn Exchange>,
     /// Cancelled once the task stops running on the worker (it finished, failed or was
     /// stopped, its worker was lost, or its deployment was dropped).
+    pub stopped: CancellationToken,
+}
+
+/// The input queue of a running task; see [`TaskScheduler::task_input`].
+pub struct TaskInput {
+    pub deployment: String,
+    /// The function's input schema; every queued batch has its fields.
+    pub input_schema: SchemaRef,
+    /// Batches routed to the task. Ends once the task's queue is removed.
+    pub receiver: mpsc::Receiver<RecordBatch>,
+    /// Cancelled once the task stops running on the worker.
     pub stopped: CancellationToken,
 }
 
@@ -164,20 +184,24 @@ struct TaskEntry {
     retry_at: Option<Instant>,
     /// Set while the task runs on a worker; cancelled when it stops running there.
     running: Option<CancellationToken>,
+    /// The deployment's input router; holds the task's input queue while it runs.
+    input: Arc<InputRouter>,
 }
 
 impl TaskEntry {
-    /// Marks the task as no longer running on its worker.
-    fn stop_running(&mut self) {
+    /// Marks the task as no longer running on its worker and removes its input queue.
+    fn stop_running(&mut self, task_id: Uuid) {
         if let Some(ct) = self.running.take() {
             ct.cancel();
         }
+        self.input.remove_task(task_id);
     }
 }
 
 struct DeploymentEntry {
     function: String,
     output_schema: Option<SchemaRef>,
+    input: Arc<InputRouter>,
     tasks: Vec<Uuid>,
 }
 
@@ -313,6 +337,11 @@ impl TaskScheduler {
             }
             Err(err) => return Err(err.into()),
         }
+        let input = Arc::new(InputRouter::new(
+            name,
+            sig.input_schema.clone(),
+            self.inner.config.task_input_buffer_batches,
+        ));
         let mut ids = Vec::with_capacity(tasks.len());
         for (task_id, args) in tasks {
             ids.push(task_id);
@@ -329,6 +358,7 @@ impl TaskScheduler {
                     started_at: None,
                     retry_at: None,
                     running: None,
+                    input: input.clone(),
                 },
             );
         }
@@ -337,6 +367,7 @@ impl TaskScheduler {
             DeploymentEntry {
                 function: function.to_string(),
                 output_schema: sig.output_schema.clone(),
+                input,
                 tasks: ids,
             },
         );
@@ -355,8 +386,8 @@ impl TaskScheduler {
         Ok(info)
     }
 
-    /// Sends `StopTask` for every running task of the deployment, closes and removes its
-    /// exchange and removes it from the catalog. Its function's signature is forgotten if
+    /// Sends `StopTask` for every running task of the deployment, closes its input router,
+    /// closes and removes its exchange and removes it from the catalog. Its function's signature is forgotten if
     /// nothing else uses it.
     pub fn drop_deployment(&self, name: &str) -> Result<(), SchedulerError> {
         let mut state = self.lock();
@@ -371,11 +402,12 @@ impl TaskScheduler {
             Err(err) => return Err(err.into()),
         }
         if let Some(entry) = state.deployments.remove(name) {
+            entry.input.close();
             for task_id in entry.tasks {
                 let Some(mut task) = state.tasks.remove(&task_id) else {
                     continue;
                 };
-                task.stop_running();
+                task.stop_running(task_id);
                 let Some(worker_id) = task.worker else {
                     continue;
                 };
@@ -434,6 +466,46 @@ impl TaskScheduler {
             function: deployment.function.clone(),
             output_schema,
             exchange,
+        })
+    }
+
+    /// The input router of deployment `name`, for inserts. Errors if the deployment is unknown
+    /// or its function has no input schema.
+    pub fn deployment_input(&self, name: &str) -> Result<Arc<InputRouter>, SchedulerError> {
+        let state = self.lock();
+        let deployment = state
+            .deployments
+            .get(name)
+            .ok_or_else(|| SchedulerError::DeploymentNotFound(name.to_string()))?;
+        if deployment.input.input_schema().is_none() {
+            return Err(SchedulerError::NoInputSchema(deployment.function.clone()));
+        }
+        Ok(deployment.input.clone())
+    }
+
+    /// The input queue of a task that is running on `worker_id`, for its `SubscribeInput`
+    /// stream. The queue can be taken once per task run.
+    pub fn task_input(&self, worker_id: Uuid, task_id: Uuid) -> Result<TaskInput, SchedulerError> {
+        let state = self.lock();
+        let not_running = || SchedulerError::TaskNotRunning { task_id, worker_id };
+        let task = state.tasks.get(&task_id).ok_or_else(not_running)?;
+        let stopped = match &task.running {
+            Some(ct) if task.state == TaskState::Running && task.worker == Some(worker_id) => {
+                ct.clone()
+            }
+            _ => return Err(not_running()),
+        };
+        let input_schema = task
+            .input
+            .input_schema()
+            .cloned()
+            .ok_or_else(|| SchedulerError::NoInputSchema(task.function.clone()))?;
+        let receiver = task.input.take_receiver(task_id)?;
+        Ok(TaskInput {
+            deployment: task.deployment.clone(),
+            input_schema,
+            receiver,
+            stopped,
         })
     }
 
@@ -571,7 +643,7 @@ impl TaskScheduler {
                 task.state = TaskState::Pending;
                 task.worker = None;
                 task.started_at = None;
-                task.stop_running();
+                task.stop_running(*task_id);
                 moved.push((*task_id, task.deployment.clone()));
             }
         }
@@ -636,7 +708,7 @@ impl TaskScheduler {
         }
         task.worker = None;
         task.started_at = None;
-        task.stop_running();
+        task.stop_running(task_id);
         let event = TaskEvent::Stopped {
             deployment: task.deployment.clone(),
             task_id,
@@ -709,6 +781,7 @@ impl TaskScheduler {
                         task.worker = Some(worker.id);
                         task.started_at = Some(now);
                         task.running = Some(CancellationToken::new());
+                        task.input.add_task(task_id);
                         info!(
                             "task {} of {} placed on worker {}",
                             task_id, task.deployment, worker.id

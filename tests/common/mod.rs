@@ -86,6 +86,24 @@ impl TestDb {
         restart_backoff_base_ms: u64,
         restart_backoff_max_ms: u64,
     ) -> Self {
+        Self::start_with_input_buffer(
+            heartbeat_interval_ms,
+            heartbeat_missed_limit,
+            restart_backoff_base_ms,
+            restart_backoff_max_ms,
+            16,
+        )
+        .await
+    }
+
+    /// Like [`TestDb::start_with_backoff`], with `task_input_buffer_batches` set.
+    pub async fn start_with_input_buffer(
+        heartbeat_interval_ms: u64,
+        heartbeat_missed_limit: u32,
+        restart_backoff_base_ms: u64,
+        restart_backoff_max_ms: u64,
+        task_input_buffer_batches: usize,
+    ) -> Self {
         let ctx = TestContext::new();
         // Bind port 0 and hand the listener to the node, so parallel tests never race for a
         // port between probing it and binding it.
@@ -102,6 +120,7 @@ impl TestDb {
             exchange_subscriber_buffer_batches: 16,
             restart_backoff_base_ms,
             restart_backoff_max_ms,
+            task_input_buffer_batches,
         })
         .expect("create db");
         let registry = db.registry().clone();

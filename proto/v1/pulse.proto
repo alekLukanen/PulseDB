@@ -128,6 +128,21 @@ message PublishBatchesRequest {
 
 message PublishBatchesResponse {}
 
+// -----------------------------------------
+// SubscribeInput: batches inserted into a running task's deployment
+
+message SubscribeInputRequest {
+  // uuid of the task.
+  string task_id = 1;
+  // uuid the worker got in Registered.
+  string worker_id = 2;
+}
+
+message InputBatch {
+  // Arrow IPC stream bytes holding one record batch with the function's input schema.
+  bytes batch = 1;
+}
+
 service PulseWorker {
   // Long-lived control stream, one per connected worker.
   rpc WorkerSession(stream WorkerMessage) returns (stream DbMessage);
@@ -135,6 +150,11 @@ service PulseWorker {
   // reads the next message only after the previous batch is published, so a slow exchange
   // slows the task. The node ends the call when the task stops or its deployment is dropped.
   rpc PublishBatches(stream PublishBatchesRequest) returns (PublishBatchesResponse);
+  // One call per running task whose function has an input schema: the batches routed to the
+  // task's input queue. The node takes the next batch from the queue only when the stream can
+  // send it, so a task that stops reading eventually fills its queue. The node ends the call
+  // when the task stops or its deployment is dropped.
+  rpc SubscribeInput(SubscribeInputRequest) returns (stream InputBatch);
 }
 
 // -----------------------------------------
