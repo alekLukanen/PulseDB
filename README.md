@@ -4,6 +4,8 @@ PulseDB is a streaming-first database. You write Rust functions, **deploy** them
 cluster as named streams, process those streams with SQL into **tables**, and send records back
 **into** deployments with `INSERT`.
 
+It's currently a work in progress and doesn't function yet.
+
 The full design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## How it runs
