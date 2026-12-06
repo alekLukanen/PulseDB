@@ -161,11 +161,11 @@ async fn show_deployments_and_tasks_list_a_deployment() {
 #[tokio::test]
 async fn unsupported_statement_stops_execution() {
     let fx = Fixture::new();
-    let (out, res) = fx.run("show deployments; select 1; show tasks;").await;
+    let (out, res) = fx.run("show deployments; show tables; show tasks;").await;
     assert_eq!(out, vec![SqlOutput::Schema(deployments_schema())]);
     let err = res.unwrap_err();
     assert!(matches!(err, SqlError::Parse(_)), "{err:?}");
-    assert_eq!(err.to_string(), "unsupported statement: select 1");
+    assert_eq!(err.to_string(), "unsupported statement: show tables");
 }
 
 #[tokio::test]

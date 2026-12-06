@@ -24,7 +24,7 @@ The agreed v1 design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); follow 
   blocking/lossy subscribers) and the `ExchangeRegistry` keyed by deployment name
 - `src/pulse_db/sql/` - statement dispatch for `ExecuteSql`: `parser.rs` (statement splitting and
   the hand-written parser: `show deployments`, `show tasks`, `deploy f(args) as name` and
-  `drop deploy name`, with args parsed by sqlparser), `deploy.rs` (literal arg checking and
+  `drop deploy name`, with args parsed by sqlparser; `select` is parsed by sqlparser), `deploy.rs` (literal arg checking and
   conversion against the function signature, and the `DeploymentDropHook` that `drop deploy`
   calls to stop dependent streaming queries; default `NoDependents`) and `executor.rs`
   (`SqlEngine`: runs statements in order, stops at the first error); `expr.rs` evaluates sqlparser
@@ -32,7 +32,9 @@ The agreed v1 design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); follow 
   filter helpers and `Projection` (output schema with aliases), and `planner.rs` plans a
   single-source `select` into a `SelectPipeline` (source, filter, projection, limit) over an
   async `BatchSource` opened through a `SourceResolver` (`SourceRegistry` plugs in providers for
-  tables, `deploy.<name>` and table functions), rejecting constructs outside the v1 subset
+  tables, `deploy.<name>` and table functions), rejecting constructs outside the v1 subset;
+  `live_tail.rs` provides the `deploy.<name>` source (a lossy exchange subscription) that
+  `SqlEngine` uses for live-tail `select`s, ending with a `Status` if batches were dropped
 - `src/pulse_db/rpc/v1/server/` - `worker.rs` serves `PulseWorker`, `client.rs` serves
   `PulseClient.ExecuteSql` (streams schema/batch Arrow IPC bytes, status and error messages)
 - `src/pulse_client/` - async client library (`connect(addr)`, `execute(sql)` returning a result stream)

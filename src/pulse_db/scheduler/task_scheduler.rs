@@ -103,6 +103,15 @@ pub struct TaskOutput {
     pub stopped: CancellationToken,
 }
 
+/// A deployment's output stream; see [`TaskScheduler::deployment_output`].
+#[derive(Clone)]
+pub struct DeploymentOutput {
+    pub function: String,
+    /// The function's output schema; every batch in the exchange has its fields.
+    pub output_schema: SchemaRef,
+    pub exchange: Arc<dyn Exchange>,
+}
+
 /// A task lifecycle change on a worker.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TaskEvent {
@@ -401,6 +410,31 @@ impl TaskScheduler {
 
     pub fn deployment(&self, name: &str) -> Option<DeploymentInfo> {
         deployment_info(&self.lock(), name)
+    }
+
+    /// The function, output schema and exchange of deployment `name`, for consumers of its
+    /// stream (live tails). Errors if the deployment is unknown, its function has no output
+    /// schema or it has no exchange.
+    pub fn deployment_output(&self, name: &str) -> Result<DeploymentOutput, SchedulerError> {
+        let state = self.lock();
+        let deployment = state
+            .deployments
+            .get(name)
+            .ok_or_else(|| SchedulerError::DeploymentNotFound(name.to_string()))?;
+        let output_schema = deployment
+            .output_schema
+            .clone()
+            .ok_or_else(|| SchedulerError::NoOutputSchema(deployment.function.clone()))?;
+        let exchange = self
+            .inner
+            .exchanges
+            .get(name)
+            .ok_or_else(|| SchedulerError::NoExchange(name.to_string()))?;
+        Ok(DeploymentOutput {
+            function: deployment.function.clone(),
+            output_schema,
+            exchange,
+        })
     }
 
     /// The output target of a task that is running on `worker_id`, for its `PublishBatches`

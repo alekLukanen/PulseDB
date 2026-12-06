@@ -54,11 +54,6 @@ impl InMemoryExchange {
     pub fn buffer_batches(&self) -> usize {
         self.buffer_batches
     }
-
-    /// Number of current subscribers.
-    pub fn subscriber_count(&self) -> usize {
-        self.inner.lock().subscribers.len()
-    }
 }
 
 #[tonic::async_trait]
@@ -132,6 +127,10 @@ impl Exchange for InMemoryExchange {
 
     fn is_closed(&self) -> bool {
         self.inner.closed.is_cancelled()
+    }
+
+    fn subscriber_count(&self) -> usize {
+        self.inner.lock().subscribers.len()
     }
 }
 
