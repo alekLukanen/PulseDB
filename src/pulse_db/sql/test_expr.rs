@@ -310,6 +310,62 @@ fn now_comes_from_the_context() {
 }
 
 #[test]
+fn query_start_ts_comes_from_the_context_and_stays_fixed() {
+    // A new query starts now.
+    assert_eq!(
+        timestamps(&eval("query_start_ts()")),
+        vec![Some(1_000_000_000); 4]
+    );
+    let ctx = EvalContext::new(100).with_query_start(7);
+    let start = evaluate(&parse("QUERY_START_TS()"), &test_batch(), &ctx).unwrap();
+    assert_eq!(timestamps(&start), vec![Some(7); 4]);
+
+    // Moving `now()` to the next unit of work keeps `query_start_ts()`.
+    let later = ctx.with_now(500);
+    let now = evaluate(&parse("now()"), &test_batch(), &later).unwrap();
+    let start = evaluate(&parse("query_start_ts()"), &test_batch(), &later).unwrap();
+    assert_eq!(timestamps(&now), vec![Some(500); 4]);
+    assert_eq!(timestamps(&start), vec![Some(7); 4]);
+    assert!(matches!(eval_err("query_start_ts(1)"), ExprError::Type(_)));
+}
+
+#[test]
+fn query_start_ts_of_a_streaming_query_is_saved_in_the_catalog() {
+    use std::collections::BTreeMap;
+
+    use crate::pkg::test_utils::TestContext;
+    use crate::pulse_db::catalog::{Catalog, QueryEndpoint, QueryKind, StreamingQuery};
+
+    let test = TestContext::new();
+    let started = 1_700_000_000_000_000;
+    let catalog = Catalog::load(test.temp_dir()).unwrap();
+    catalog
+        .create_query(StreamingQuery {
+            id: "q1".to_string(),
+            sql: "insert into deploy.d select * from t".to_string(),
+            kind: QueryKind::StreamingInsert,
+            query_start_ts: started,
+            sources: vec![QueryEndpoint::Table("t".to_string())],
+            target: QueryEndpoint::Deployment("d".to_string()),
+            cursors: BTreeMap::new(),
+        })
+        .unwrap();
+    drop(catalog);
+
+    // After a restart, the query's `query_start_ts()` is still the saved value.
+    let reloaded = Catalog::load(test.temp_dir()).unwrap();
+    let query = reloaded.query("q1").unwrap().unwrap();
+    let ctx = EvalContext::for_streaming_query(&query, started + 60 * MINUTE_MICROS);
+    let start = evaluate(&parse("query_start_ts()"), &test_batch(), &ctx).unwrap();
+    let now = evaluate(&parse("now()"), &test_batch(), &ctx).unwrap();
+    assert_eq!(timestamps(&start), vec![Some(started); 4]);
+    assert_eq!(
+        timestamps(&now),
+        vec![Some(started + 60 * MINUTE_MICROS); 4]
+    );
+}
+
+#[test]
 fn created_ts_within_last_five_minutes_of_fixed_now() {
     let now = 1_700_000_000_000_000;
     let schema = Arc::new(Schema::new(vec![Field::new(

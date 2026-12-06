@@ -104,12 +104,34 @@ impl fmt::Display for SourceRef {
     }
 }
 
+/// What the planner knows about a query when it opens the source, so the source can skip data
+/// the query would filter out anyway (table sources prune commits on the hidden columns). The
+/// `where` filter is still applied to every batch the source yields, so a source may ignore this.
+#[derive(Debug, Clone, Copy)]
+pub struct Scan<'a> {
+    /// The query's `where` predicate, if any. Its column qualifiers are already checked.
+    pub filter: Option<&'a Expr>,
+    /// The context the query starts with (`now()` and `query_start_ts()`).
+    pub ctx: EvalContext,
+}
+
 /// Opens a [`BatchSource`] for a [`SourceRef`].
 pub trait SourceResolver: Send + Sync {
     fn resolve<'a>(
         &'a self,
         source: &'a SourceRef,
     ) -> BoxFuture<'a, Result<Box<dyn BatchSource>, PlanError>>;
+
+    /// Opens `source` for a query described by `scan`. Defaults to [`resolve`](Self::resolve),
+    /// ignoring `scan`.
+    fn resolve_scan<'a>(
+        &'a self,
+        source: &'a SourceRef,
+        scan: Scan<'a>,
+    ) -> BoxFuture<'a, Result<Box<dyn BatchSource>, PlanError>> {
+        let _ = scan;
+        self.resolve(source)
+    }
 }
 
 /// A [`SourceResolver`] assembled from pluggable providers. A source with no provider is an
@@ -146,32 +168,51 @@ impl SourceRegistry {
     }
 }
 
+impl SourceRegistry {
+    fn provider(&self, source: &SourceRef) -> Option<&Arc<dyn SourceResolver>> {
+        match source {
+            SourceRef::Table { .. } => self.tables.as_ref(),
+            SourceRef::Deployment { .. } => self.deployments.as_ref(),
+            SourceRef::TableFunction { name, .. } => self.table_functions.get(name),
+        }
+    }
+}
+
 impl SourceResolver for SourceRegistry {
     fn resolve<'a>(
         &'a self,
         source: &'a SourceRef,
     ) -> BoxFuture<'a, Result<Box<dyn BatchSource>, PlanError>> {
-        let provider = match source {
-            SourceRef::Table { .. } => self.tables.as_ref(),
-            SourceRef::Deployment { .. } => self.deployments.as_ref(),
-            SourceRef::TableFunction { name, .. } => self.table_functions.get(name),
-        };
-        match provider {
+        match self.provider(source) {
             Some(provider) => provider.resolve(source),
-            None => {
-                let err = match source {
-                    SourceRef::TableFunction { name, .. } => {
-                        PlanError::UnknownSource(format!("table function {name}"))
-                    }
-                    other => PlanError::UnknownSource(other.to_string()),
-                };
-                Box::pin(async move { Err(err) })
-            }
+            None => no_provider(source),
+        }
+    }
+
+    fn resolve_scan<'a>(
+        &'a self,
+        source: &'a SourceRef,
+        scan: Scan<'a>,
+    ) -> BoxFuture<'a, Result<Box<dyn BatchSource>, PlanError>> {
+        match self.provider(source) {
+            Some(provider) => provider.resolve_scan(source, scan),
+            None => no_provider(source),
         }
     }
 }
 
-/// Supplies the [`EvalContext`] for each source batch (the value of `now()`).
+fn no_provider<'a>(source: &SourceRef) -> BoxFuture<'a, Result<Box<dyn BatchSource>, PlanError>> {
+    let err = match source {
+        SourceRef::TableFunction { name, .. } => {
+            PlanError::UnknownSource(format!("table function {name}"))
+        }
+        other => PlanError::UnknownSource(other.to_string()),
+    };
+    Box::pin(async move { Err(err) })
+}
+
+/// Supplies the [`EvalContext`] for each source batch (the value of `now()`; `query_start_ts()`
+/// should stay the same for the whole query).
 pub type ContextFn = Box<dyn FnMut() -> EvalContext + Send>;
 
 /// The plan for one `select`: source, then filter, then projection, then limit.
@@ -289,7 +330,11 @@ pub async fn plan_select(
     }
     let remaining = limit(query)?;
 
-    let source = resolver.resolve(&source_ref).await?;
+    let scan = Scan {
+        filter: filter.as_ref(),
+        ctx,
+    };
+    let source = resolver.resolve_scan(&source_ref, scan).await?;
     let schema = source.schema();
     if let Some(predicate) = &filter {
         // Type-check the predicate before any data flows.

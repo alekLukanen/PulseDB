@@ -160,12 +160,14 @@ impl SqlEngine {
             _ = ct.cancelled() => return Err(SqlError::Cancelled),
             planned = plan_select(query, &self.sources, ctx) => planned?,
         };
-        // `now()` is evaluated once per snapshot query and once per incoming batch for streams.
+        // `now()` is evaluated once per snapshot query and once per incoming batch for streams;
+        // `query_start_ts()` is fixed when the query starts.
         let mut pipeline = match planned.source_ref() {
             SourceRef::Table { .. } => planned,
             _ => {
+                // `query_start_ts()` stays the time the query started.
                 let clock = self.clock.clone();
-                planned.with_context_fn(Box::new(move || EvalContext::new(clock.now_micros())))
+                planned.with_context_fn(Box::new(move || ctx.with_now(clock.now_micros())))
             }
         };
         send(out, ct, SqlOutput::Schema(pipeline.schema().clone())).await?;

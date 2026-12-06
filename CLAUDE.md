@@ -31,23 +31,25 @@ The agreed v1 design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); follow 
 - `src/pulse_db/storage/` - `TableStorage`: Parquet tables via opendal's `fs` service rooted at
   `data_dir` (`tables/<table>/<uuid>.parquet`); `commit` writes the file, then records the commit
   in the catalog, then notifies `subscribe` watchers (last `commit_seq`); `read_commits` /
-  `read_table` read only catalog-recorded commits in `commit_seq` order; `drop_table` removes the
-  table from the catalog and deletes its directory
+  `read_table` read only catalog-recorded commits in `commit_seq` order (`read_commits_with_hidden`
+  also fills in the hidden `__commit_seq`/`__commit_ts` columns, defined in `hidden.rs`; table
+  columns cannot use those names); `drop_table` removes the table from the catalog and deletes its directory
 - `src/pulse_db/sql/` - statement dispatch for `ExecuteSql`: `parser.rs` (statement splitting and
   the hand-written parser: `show deployments`, `show tasks`, `deploy f(args) as name` and
   `drop deploy name`, with args parsed by sqlparser; `select` is parsed by sqlparser), `deploy.rs` (literal arg checking and
   conversion against the function signature, and the `DeploymentDropHook` that `drop deploy`
   calls to stop dependent streaming queries; default `NoDependents`) and `executor.rs`
   (`SqlEngine`: runs statements in order, stops at the first error); `expr.rs` evaluates sqlparser
-  `Expr`s over a `RecordBatch` with an `EvalContext` (holding `now`), `projection.rs` has the
-  filter helpers and `Projection` (output schema with aliases), and `planner.rs` plans a
+  `Expr`s over a `RecordBatch` with an `EvalContext` (holding `now` and `query_start_ts`), `projection.rs` has the
+  filter helpers and `Projection` (output schema with aliases; `*` skips hidden columns), and `planner.rs` plans a
   single-source `select` into a `SelectPipeline` (source, filter, projection, limit) over an
   async `BatchSource` opened through a `SourceResolver` (`SourceRegistry` plugs in providers for
   tables, `deploy.<name>` and table functions), rejecting constructs outside the v1 subset;
   `live_tail.rs` provides the `deploy.<name>` source (a lossy exchange subscription) that
   `SqlEngine` uses for live-tail `select`s, ending with a `Status` if batches were dropped;
   `table_source.rs` provides the table source for snapshot `select`s (the commit list is taken
-  when the query starts and read one commit at a time through `TableStorage`);
+  when the query starts, pruned by `and`-ed comparisons of the hidden columns with constants
+  passed in the planner's `Scan`, and read one commit at a time through `TableStorage`);
   `batch.rs` has the `batch(source, n, 'interval')` windowing operator (`Windower` over any
   planner `BatchSource`, yielding `Window`s) and `BatchArgs` argument checking
   (`parser::parse_sql` accepts `10_000`-style numbers)

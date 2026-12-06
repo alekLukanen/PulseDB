@@ -16,7 +16,8 @@ pub use executor::{SqlEngine, SqlError, SqlOutput};
 pub use expr::{evaluate, EvalContext, ExprError};
 pub use live_tail::{DeploymentSource, DeploymentSources, LiveTailError};
 pub use planner::{
-    plan_select, BatchSource, PlanError, SelectPipeline, SourceRef, SourceRegistry, SourceResolver,
+    plan_select, BatchSource, PlanError, Scan, SelectPipeline, SourceRef, SourceRegistry,
+    SourceResolver,
 };
 pub use projection::{filter_batch, filter_mask, Projection};
 pub use table_source::{TableSource, TableSources};

@@ -14,6 +14,7 @@ use parquet::file::properties::WriterProperties;
 use thiserror::Error;
 use tokio::sync::watch;
 
+use super::hidden;
 use crate::pulse_db::catalog::{Catalog, CatalogError, Commit, Table};
 
 /// Directory under `data_dir` holding one sub-directory per table.
@@ -36,6 +37,8 @@ pub enum StorageError {
     Arrow(#[from] ArrowError),
     #[error("invalid table name '{0}'")]
     InvalidTableName(String),
+    #[error("column name '{0}' is reserved for a hidden column")]
+    ReservedColumnName(String),
     #[error("table '{0}' not found")]
     TableNotFound(String),
     #[error("batch schema does not match the schema of table '{0}'")]
@@ -91,6 +94,13 @@ impl TableStorage {
         streaming: bool,
     ) -> Result<Table, StorageError> {
         validate_table_name(name)?;
+        if let Some(field) = schema
+            .fields()
+            .iter()
+            .find(|f| hidden::is_hidden_name(f.name()))
+        {
+            return Err(StorageError::ReservedColumnName(field.name().clone()));
+        }
         let table = Table::new(name, schema, streaming);
         self.catalog.create_table(table.clone())?;
         Ok(table)
@@ -174,6 +184,30 @@ impl TableStorage {
                 for batch in reader {
                     out.push(batch?.with_schema(schema.clone())?);
                 }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Like [`read_commits`](Self::read_commits), but each batch also has the hidden columns
+    /// (`__commit_seq`, `__commit_ts`) filled in from its commit. Batches are returned with
+    /// [`hidden::with_hidden_fields`] of `schema`.
+    pub async fn read_commits_with_hidden(
+        &self,
+        schema: &SchemaRef,
+        commits: &[Commit],
+    ) -> Result<Vec<RecordBatch>, StorageError> {
+        let out_schema = hidden::with_hidden_fields(schema);
+        let mut ordered: Vec<&Commit> = commits.iter().collect();
+        ordered.sort_by_key(|c| c.commit_seq);
+
+        let mut out = Vec::new();
+        for commit in ordered {
+            for batch in self
+                .read_commits(schema, std::slice::from_ref(commit))
+                .await?
+            {
+                out.push(hidden::with_commit_columns(&batch, &out_schema, commit)?);
             }
         }
         Ok(out)

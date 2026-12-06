@@ -148,7 +148,7 @@ async fn finish(handle: JoinHandle<Result<(), SqlError>>) -> Result<(), SqlError
 async fn tail_applies_where_projection_and_limit_with_now_per_batch() {
     let fx = Fixture::new(16);
     let (mut rx, handle) = fx.spawn(
-        "select n, now() as t from deploy.C where n <> 2 limit 3",
+        "select n, now() as t, query_start_ts() as s from deploy.C where n <> 2 limit 3",
         64,
         CancellationToken::new(),
     );
@@ -174,14 +174,17 @@ async fn tail_applies_where_projection_and_limit_with_now_per_batch() {
         .collect();
     let mut rows = Vec::new();
     let mut nows = Vec::new();
+    let mut starts = Vec::new();
     for b in &batches {
         assert_eq!(b.schema().field(0).name(), "n");
         assert_eq!(b.schema().field(1).name(), "t");
         let n = b.column(0).as_primitive::<Int64Type>();
         let t = b.column(1).as_primitive::<TimestampMicrosecondType>();
+        let s = b.column(2).as_primitive::<TimestampMicrosecondType>();
         for i in 0..b.num_rows() {
             rows.push(n.value(i));
             nows.push(t.value(i));
+            starts.push(s.value(i));
         }
         // One `now()` per incoming batch.
         assert!((0..t.len()).all(|i| t.value(i) == t.value(0)));
@@ -189,6 +192,9 @@ async fn tail_applies_where_projection_and_limit_with_now_per_batch() {
     assert_eq!(rows, vec![0, 1, 3]);
     assert_eq!(batches.len(), 2);
     assert!(nows[0] < nows[2], "now() must advance per batch: {nows:?}");
+    // `query_start_ts()` is fixed when the query starts, before any batch.
+    assert!(starts.iter().all(|s| *s == starts[0]), "{starts:?}");
+    assert!(starts[0] < nows[0], "{starts:?} {nows:?}");
 }
 
 #[tokio::test]
