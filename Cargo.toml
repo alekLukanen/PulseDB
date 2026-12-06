@@ -28,6 +28,10 @@ uuid = { version = "1.29.2", features = ["v4", "serde"] }
 # arrow
 arrow = { version = "60.2.0", default-features = false, features = ["ipc", "prettyprint", "chrono-tz"] }
 
+# storage
+parquet = { version = "60.2.0", default-features = false, features = ["arrow", "snap"] }
+opendal = { version = "0.59.5", default-features = false, features = ["services-fs"] }
+
 # sql
 sqlparser = "0.64.0"
 

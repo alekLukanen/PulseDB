@@ -22,6 +22,11 @@ The agreed v1 design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); follow 
   validating `PublishBatches` streams)
 - `src/pulse_db/exchange/` - per-deployment `Exchange` trait, `InMemoryExchange` (bounded
   blocking/lossy subscribers) and the `ExchangeRegistry` keyed by deployment name
+- `src/pulse_db/storage/` - `TableStorage`: Parquet tables via opendal's `fs` service rooted at
+  `data_dir` (`tables/<table>/<uuid>.parquet`); `commit` writes the file, then records the commit
+  in the catalog, then notifies `subscribe` watchers (last `commit_seq`); `read_commits` /
+  `read_table` read only catalog-recorded commits in `commit_seq` order; `drop_table` removes the
+  table from the catalog and deletes its directory
 - `src/pulse_db/sql/` - statement dispatch for `ExecuteSql`: `parser.rs` (statement splitting and
   the hand-written parser: `show deployments`, `show tasks`, `deploy f(args) as name` and
   `drop deploy name`, with args parsed by sqlparser), `deploy.rs` (literal arg checking and
