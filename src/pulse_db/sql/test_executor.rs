@@ -1,25 +1,29 @@
 use std::sync::{Arc, Mutex};
 
 use arrow::array::{Array, AsArray};
-use arrow::datatypes::{UInt32Type, UInt64Type};
+use arrow::datatypes::{DataType, Field, Int64Type, Schema, UInt32Type, UInt64Type};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::deploy::DeploymentDropHook;
 use super::executor::*;
-use crate::pkg::test_utils::TestContext;
+use super::streaming::QueryState;
+use crate::pkg::test_utils::{int64_batch, TestContext};
 use crate::pulse_db::catalog::Catalog;
+use crate::pulse_db::catalog::QueryEndpoint;
 use crate::pulse_db::exchange::{ExchangeRegistry, DEFAULT_SUBSCRIBER_BUFFER_BATCHES};
 use crate::pulse_db::scheduler::registry::WorkerRegistry;
 use crate::pulse_db::scheduler::task_scheduler::{SchedulerConfig, TaskScheduler};
 use crate::pulse_db::storage::TableStorage;
 use crate::pulse_worker::function::{ArgType, FunctionSignature, ScalarValue};
+use arrow::record_batch::RecordBatch;
 
 struct Fixture {
     _ctx: TestContext,
     registry: WorkerRegistry,
     scheduler: TaskScheduler,
     catalog: Arc<Catalog>,
+    storage: Arc<TableStorage>,
     engine: SqlEngine,
 }
 
@@ -51,6 +55,7 @@ impl Fixture {
             registry,
             scheduler,
             catalog,
+            storage,
             engine,
         }
     }
@@ -79,6 +84,33 @@ impl Fixture {
                 "f",
                 vec![vec![ScalarValue::Int64(1)], vec![ScalarValue::Int64(2)]],
             )
+            .unwrap();
+    }
+
+    /// Registers a worker with `g()` emitting Int64 column `n` and creates deployment `c`
+    /// (not placed). Batches can be published straight into its exchange.
+    fn deploy_counter(&self) {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        self.registry
+            .register(
+                "wc".into(),
+                4,
+                vec![FunctionSignature {
+                    name: "g".into(),
+                    arg_types: vec![],
+                    output_schema: Some(Arc::new(Schema::new(vec![Field::new(
+                        "n",
+                        DataType::Int64,
+                        false,
+                    )]))),
+                    input_schema: None,
+                }],
+                tx,
+                CancellationToken::new(),
+            )
+            .unwrap();
+        self.scheduler
+            .create_deployment("c", "g", vec![vec![]])
             .unwrap();
     }
 
@@ -163,11 +195,11 @@ async fn show_deployments_and_tasks_list_a_deployment() {
 #[tokio::test]
 async fn unsupported_statement_stops_execution() {
     let fx = Fixture::new();
-    let (out, res) = fx.run("show deployments; show tables; show tasks;").await;
+    let (out, res) = fx.run("show deployments; show bogus; show tasks;").await;
     assert_eq!(out, vec![SqlOutput::Schema(deployments_schema())]);
     let err = res.unwrap_err();
     assert!(matches!(err, SqlError::Parse(_)), "{err:?}");
-    assert_eq!(err.to_string(), "unsupported statement: show tables");
+    assert_eq!(err.to_string(), "unsupported statement: show bogus");
 }
 
 #[tokio::test]
@@ -259,4 +291,168 @@ async fn drop_deploy_removes_the_deployment_and_calls_the_hook() {
     let (_, res) = fx.run("drop deploy d").await;
     assert_eq!(res.unwrap_err().to_string(), "deployment d not found");
     assert_eq!(hook.0.lock().unwrap().len(), 1);
+}
+
+/// The single batch of a `show` result.
+fn show_batch(out: &[SqlOutput]) -> RecordBatch {
+    match out {
+        [SqlOutput::Schema(_), SqlOutput::Batch(batch)] => batch.clone(),
+        other => panic!("expected a schema and a batch, got {other:?}"),
+    }
+}
+
+async fn wait_for(mut cond: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !cond() {
+        assert!(tokio::time::Instant::now() < deadline, "condition not met");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
+async fn show_tables_and_queries_on_a_fresh_db_are_empty_with_columns() {
+    let fx = Fixture::new();
+    let (out, res) = fx.run("show tables; show queries").await;
+    res.unwrap();
+    assert_eq!(
+        out,
+        vec![
+            SqlOutput::Schema(tables_schema()),
+            SqlOutput::Schema(queries_schema())
+        ]
+    );
+}
+
+#[tokio::test]
+async fn create_table_as_commits_each_window_until_the_deployment_is_dropped() {
+    let fx = Fixture::new();
+    fx.deploy_counter();
+    let sql =
+        "create table t as (select n * 10 as m from batch(deploy.c, 3, '1 hour') where n <> 4)";
+    let (out, res) = fx.run(sql).await;
+    res.unwrap();
+    let [SqlOutput::Status(status)] = out.as_slice() else {
+        panic!("expected a status, got {out:?}");
+    };
+    let id = fx
+        .catalog
+        .snapshot()
+        .unwrap()
+        .queries
+        .into_keys()
+        .next()
+        .unwrap();
+    assert_eq!(status, &format!("created table t (streaming query {id})"));
+
+    let table = fx.catalog.table("t").unwrap().unwrap();
+    assert!(table.streaming);
+    assert_eq!(table.schema.fields().len(), 1);
+    assert_eq!(table.schema.field(0).name(), "m");
+    let query = fx.catalog.query(&id).unwrap().unwrap();
+    assert_eq!(query.sql, sql);
+    assert_eq!(
+        query.sources,
+        vec![QueryEndpoint::Deployment("c".to_string())]
+    );
+    assert_eq!(query.target, QueryEndpoint::Table("t".to_string()));
+
+    // The query subscribed as a blocking subscriber.
+    let exchange = fx.scheduler.exchanges().get("c").unwrap();
+    assert_eq!(exchange.subscriber_count(), 1);
+    exchange.publish(int64_batch("n", &[1, 2])).await.unwrap();
+    exchange
+        .publish(int64_batch("n", &[3, 4, 5, 6, 7]))
+        .await
+        .unwrap();
+    // Windows of 3 rows: [1 2 3], [4 5 6] (4 filtered out); 7 stays buffered.
+    wait_for(|| fx.catalog.table("t").unwrap().unwrap().commits.len() == 2).await;
+    let rows = fx.storage.read_table("t").await.unwrap();
+    let values: Vec<i64> = rows
+        .iter()
+        .flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().to_vec())
+        .collect();
+    assert_eq!(values, vec![10, 20, 30, 50, 60]);
+
+    let (out, res) = fx.run("show tables; show queries").await;
+    res.unwrap();
+    let tables = show_batch(&out[..2]);
+    assert_eq!(tables.column(0).as_string::<i32>().value(0), "t");
+    assert!(tables.column(1).as_boolean().value(0));
+    assert_eq!(tables.column(2).as_primitive::<UInt64Type>().value(0), 2);
+    assert_eq!(tables.column(3).as_primitive::<UInt64Type>().value(0), 5);
+    let queries = show_batch(&out[2..]);
+    assert_eq!(queries.num_rows(), 1);
+    assert_eq!(queries.column(0).as_string::<i32>().value(0), id);
+    assert_eq!(
+        queries.column(1).as_string::<i32>().value(0),
+        "create_table_as"
+    );
+    assert_eq!(queries.column(2).as_string::<i32>().value(0), "running");
+    assert_eq!(queries.column(3).as_string::<i32>().value(0), "t");
+    assert_eq!(queries.column(4).as_string::<i32>().value(0), sql);
+
+    // Dropping the deployment stops and removes the query; the table is kept.
+    let (_, res) = fx.run("drop deploy c").await;
+    res.unwrap();
+    assert!(fx.catalog.snapshot().unwrap().queries.is_empty());
+    assert_eq!(
+        fx.engine.streaming_queries().state(&id),
+        QueryState::Stopped
+    );
+    assert!(fx.catalog.table("t").unwrap().is_some());
+    wait_for(|| exchange.subscriber_count() == 0).await;
+}
+
+#[tokio::test]
+async fn create_table_as_errors_create_nothing() {
+    let fx = Fixture::new();
+    fx.deploy_counter();
+    fx.storage
+        .create_table("existing", Arc::new(Schema::empty()), true)
+        .unwrap();
+    for (sql, message) in [
+        (
+            "create table existing as select * from batch(deploy.c, 1, '1 second')",
+            "catalog error: table 'existing' already exists",
+        ),
+        (
+            "create table t as select * from deploy.c",
+            "create table ... as requires a batch(...) source in v1, got deploy.c",
+        ),
+        (
+            "create table t as select * from existing",
+            "create table ... as requires a batch(...) source in v1, got existing",
+        ),
+        (
+            "create table t as select * from batch(existing, 1, '1 second')",
+            "unsupported in v1: batch() source existing (only deploy.<name> streams are supported)",
+        ),
+        (
+            "create table t as select * from batch(deploy.c, 0, '1 second')",
+            "source error: batch() n must be an integer greater than 0, got 0",
+        ),
+        (
+            "create table t as select * from batch(deploy.nope, 1, '1 second')",
+            "unknown source: deploy.nope",
+        ),
+        (
+            "create table t as select nope from batch(deploy.c, 1, '1 second')",
+            "unknown column: nope",
+        ),
+    ] {
+        let (out, res) = fx.run(sql).await;
+        assert!(out.is_empty(), "{sql}: {out:?}");
+        assert_eq!(res.unwrap_err().to_string(), message, "{sql}");
+    }
+    let state = fx.catalog.snapshot().unwrap();
+    assert_eq!(state.tables.keys().collect::<Vec<_>>(), vec!["existing"]);
+    assert!(state.queries.is_empty());
+    assert_eq!(
+        fx.scheduler
+            .exchanges()
+            .get("c")
+            .unwrap()
+            .subscriber_count(),
+        0
+    );
 }

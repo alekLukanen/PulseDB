@@ -35,15 +35,15 @@ The agreed v1 design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); follow 
   also fills in the hidden `__commit_seq`/`__commit_ts` columns, defined in `hidden.rs`; table
   columns cannot use those names); `drop_table` removes the table from the catalog and deletes its directory
 - `src/pulse_db/sql/` - statement dispatch for `ExecuteSql`: `parser.rs` (statement splitting and
-  the hand-written parser: `show deployments`, `show tasks`, `deploy f(args) as name`,
-  `drop deploy name` and `insert into deploy.<name> [(cols)] values ...` (other insert sources,
-  such as `select`, are rejected naming the source), with args and values parsed by sqlparser;
-  `select` is parsed by sqlparser), `insert.rs` (builds the one batch of an `insert ... values`
-  against the function's `input_schema`: columns by name, omitted nullable columns null, literals
-  converted to the column types; the executor sends it through the deployment's `InputRouter`
-  with `insert_timeout_ms`), `deploy.rs` (literal arg checking and
+  the hand-written parser: `show deployments|tasks|tables|queries`, `deploy f(args) as name`,
+  `drop deploy name`, `insert into deploy.<name> [(cols)] values ...` (other insert sources,
+  such as `select`, are rejected naming the source) and `create table t as (select ...)`, with
+  args, values and queries parsed by sqlparser; `select` is parsed by sqlparser), `insert.rs`
+  (builds the one batch of an `insert ... values` against the function's `input_schema`: columns
+  by name, omitted nullable columns null, literals converted to the column types; the executor
+  sends it through the deployment's `InputRouter` with `insert_timeout_ms`), `deploy.rs` (literal arg checking and
   conversion against the function signature, and the `DeploymentDropHook` that `drop deploy`
-  calls to stop dependent streaming queries; default `NoDependents`) and `executor.rs`
+  calls to stop dependent streaming queries; `SqlEngine` uses its `StreamingQueries`) and `executor.rs`
   (`SqlEngine`: runs statements in order, stops at the first error); `expr.rs` evaluates sqlparser
   `Expr`s over a `RecordBatch` with an `EvalContext` (holding `now` and `query_start_ts`), `projection.rs` has the
   filter helpers and `Projection` (output schema with aliases; `*` skips hidden columns), and `planner.rs` plans a
@@ -56,8 +56,12 @@ The agreed v1 design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); follow 
   when the query starts, pruned by `and`-ed comparisons of the hidden columns with constants
   passed in the planner's `Scan`, and read one commit at a time through `TableStorage`);
   `batch.rs` has the `batch(source, n, 'interval')` windowing operator (`Windower` over any
-  planner `BatchSource`, yielding `Window`s) and `BatchArgs` argument checking
-  (`parser::parse_sql` accepts `10_000`-style numbers)
+  planner `BatchSource`, yielding `Window`s), `BatchArgs` argument checking
+  (`parser::parse_sql` accepts `10_000`-style numbers) and the `BatchSources` resolver
+  (`WindowSource` yields one batch per window); `streaming.rs` has `StreamingQueries`, which
+  runs persisted streaming queries as tokio tasks (`create table ... as`: blocking
+  subscription, one commit per window; runtime state for `show queries`) and is the
+  `DeploymentDropHook` that stops and removes a dropped deployment's queries
 - `src/pulse_db/rpc/v1/server/` - `worker.rs` serves `PulseWorker`, `client.rs` serves
   `PulseClient.ExecuteSql` (streams schema/batch Arrow IPC bytes, status and error messages)
 - `src/pulse_client/` - async client library (`connect(addr)`, `execute(sql)` returning a result stream)
