@@ -28,8 +28,11 @@ The agreed v1 design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); follow 
   conversion against the function signature, and the `DeploymentDropHook` that `drop deploy`
   calls to stop dependent streaming queries; default `NoDependents`) and `executor.rs`
   (`SqlEngine`: runs statements in order, stops at the first error); `expr.rs` evaluates sqlparser
-  `Expr`s over a `RecordBatch` with an `EvalContext` (holding `now`), and `projection.rs` has the
-  filter helpers and `Projection` (output schema with aliases)
+  `Expr`s over a `RecordBatch` with an `EvalContext` (holding `now`), `projection.rs` has the
+  filter helpers and `Projection` (output schema with aliases), and `planner.rs` plans a
+  single-source `select` into a `SelectPipeline` (source, filter, projection, limit) over an
+  async `BatchSource` opened through a `SourceResolver` (`SourceRegistry` plugs in providers for
+  tables, `deploy.<name>` and table functions), rejecting constructs outside the v1 subset
 - `src/pulse_db/rpc/v1/server/` - `worker.rs` serves `PulseWorker`, `client.rs` serves
   `PulseClient.ExecuteSql` (streams schema/batch Arrow IPC bytes, status and error messages)
 - `src/pulse_client/` - async client library (`connect(addr)`, `execute(sql)` returning a result stream)
