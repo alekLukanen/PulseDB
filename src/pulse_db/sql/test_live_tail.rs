@@ -14,6 +14,7 @@ use crate::pulse_db::catalog::{Catalog, Clock};
 use crate::pulse_db::exchange::{Exchange, ExchangeRegistry};
 use crate::pulse_db::scheduler::registry::WorkerRegistry;
 use crate::pulse_db::scheduler::task_scheduler::{SchedulerConfig, TaskScheduler};
+use crate::pulse_db::storage::TableStorage;
 use crate::pulse_worker::function::FunctionSignature;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -81,8 +82,11 @@ impl Fixture {
         scheduler
             .create_deployment("i", "idle", vec![vec![]])
             .unwrap();
-        let engine = SqlEngine::new(scheduler.clone(), catalog)
-            .with_clock(Arc::new(TickingClock::default()));
+        let engine = SqlEngine::new(
+            scheduler.clone(),
+            Arc::new(TableStorage::new(catalog).unwrap()),
+        )
+        .with_clock(Arc::new(TickingClock::default()));
         Self {
             _ctx: ctx,
             scheduler,

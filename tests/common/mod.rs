@@ -25,6 +25,7 @@ use pulse::pulse_db::db::worker::instance::Worker as Db;
 use pulse::pulse_db::rpc::v1::convert::TaskState;
 use pulse::pulse_db::scheduler::registry::{RegistryEvent, WorkerRegistry};
 use pulse::pulse_db::scheduler::task_scheduler::TaskScheduler;
+use pulse::pulse_db::storage::TableStorage;
 use pulse::pulse_worker::function::TaskFunction;
 use pulse::pulse_worker::worker::config::{LogLevel, WorkerConfig};
 use pulse::pulse_worker::worker::instance::{Worker, WorkerError};
@@ -64,6 +65,8 @@ pub struct TestDb {
     pub registry: WorkerRegistry,
     pub scheduler: TaskScheduler,
     pub catalog: Arc<Catalog>,
+    /// The node's table storage, for writing tables directly.
+    pub storage: Arc<TableStorage>,
     /// Address for workers, e.g. `http://127.0.0.1:1234`.
     pub url: String,
     pub ct: CancellationToken,
@@ -104,6 +107,7 @@ impl TestDb {
         let registry = db.registry().clone();
         let scheduler = db.scheduler().clone();
         let catalog = db.catalog().clone();
+        let storage = db.storage().clone();
         let ct = CancellationToken::new();
         let run_ct = ct.clone();
         let handle = tokio::spawn(async move {
@@ -115,6 +119,7 @@ impl TestDb {
             registry,
             scheduler,
             catalog,
+            storage,
             url: format!("http://{addr}"),
             ct,
             handle,

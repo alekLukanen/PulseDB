@@ -7,6 +7,7 @@ pub mod live_tail;
 pub mod parser;
 pub mod planner;
 pub mod projection;
+pub mod table_source;
 
 pub use deploy::{DeployError, DeploymentDropHook, NoDependents};
 pub use executor::{SqlEngine, SqlError, SqlOutput};
@@ -16,6 +17,7 @@ pub use planner::{
     plan_select, BatchSource, PlanError, SelectPipeline, SourceRef, SourceRegistry, SourceResolver,
 };
 pub use projection::{filter_batch, filter_mask, Projection};
+pub use table_source::{TableSource, TableSources};
 
 #[cfg(test)]
 mod test_deploy;
@@ -31,3 +33,5 @@ mod test_parser;
 mod test_planner;
 #[cfg(test)]
 mod test_projection;
+#[cfg(test)]
+mod test_table_source;
