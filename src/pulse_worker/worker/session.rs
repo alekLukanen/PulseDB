@@ -4,12 +4,15 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use arrow::record_batch::RecordBatch;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use tokio_stream::wrappers::UnboundedReceiverStream;
+use tokio_stream::wrappers::{ReceiverStream, UnboundedReceiverStream};
 use tokio_util::sync::CancellationToken;
+use tonic::transport::Channel;
 use tracing::{debug, info, warn};
 
+use crate::pkg::arrow_ipc::encode_batch;
 use crate::pulse_db::rpc::v1::convert::{
     scalars_from_proto, signature_to_proto, task_state_to_proto, TaskState,
 };
@@ -120,6 +123,8 @@ pub(crate) async fn run_session(
     let session = Session {
         config,
         registry,
+        client,
+        worker_id: registered.worker_id,
         session_ct: ct.child_token(),
         out_tx,
         tasks: HashMap::new(),
@@ -131,6 +136,10 @@ pub(crate) async fn run_session(
 struct Session<'a> {
     config: &'a WorkerConfig,
     registry: &'a FunctionRegistry,
+    /// Opens the tasks' `PublishBatches` streams.
+    client: PulseWorkerClient<Channel>,
+    /// Id the node assigned in `Registered`.
+    worker_id: String,
     /// Cancelled when the session ends; the heartbeat loop and every task token are children.
     session_ct: CancellationToken,
     out_tx: OutboundSender,
@@ -247,8 +256,14 @@ impl Session<'_> {
         info!("starting task {} ({})", task_id, start.function);
         send_status(&self.out_tx, &task_id, TaskState::Running, None);
 
+        let publisher = Publisher {
+            client: self.client.clone(),
+            worker_id: self.worker_id.clone(),
+            task_id: task_id.clone(),
+        };
         let handle = tokio::spawn(supervise(
             task_id.clone(),
+            publisher,
             function,
             ctx,
             channels,
@@ -289,13 +304,99 @@ async fn heartbeat_loop(out_tx: OutboundSender, interval: Duration, ct: Cancella
     }
 }
 
+/// Sends a task's emitted batches to the node over one `PublishBatches` stream.
+struct Publisher {
+    client: PulseWorkerClient<Channel>,
+    worker_id: String,
+    task_id: String,
+}
+
+impl Publisher {
+    /// Opens the stream on the first emitted batch and forwards batches until the task's
+    /// context is dropped, then waits for the node to accept the rest. Returns early, closing
+    /// `output_rx` so later `emit` calls fail, if the node ends the stream. Each batch is
+    /// handed to the stream only once the previous one was taken, so the node's backpressure
+    /// reaches `emit`.
+    async fn run(self, mut output_rx: mpsc::Receiver<RecordBatch>) {
+        let Publisher {
+            mut client,
+            worker_id,
+            task_id,
+        } = self;
+        let Some(first) = output_rx.recv().await else {
+            return;
+        };
+        let (tx, rx) = mpsc::channel(1);
+        let call = client.publish_batches(ReceiverStream::new(rx));
+        tokio::pin!(call);
+
+        let mut header = Some((task_id.clone(), worker_id));
+        let mut next = Some(first);
+        loop {
+            let batch = match next.take() {
+                Some(batch) => batch,
+                None => tokio::select! {
+                    batch = output_rx.recv() => match batch {
+                        Some(batch) => batch,
+                        None => break,
+                    },
+                    result = &mut call => return publish_ended(&task_id, result),
+                },
+            };
+            let bytes = match encode_batch(&batch) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    warn!(
+                        "task {} emitted a batch that cannot be encoded: {}",
+                        task_id, err
+                    );
+                    return;
+                }
+            };
+            let (first_task_id, worker_id) = header.take().unwrap_or_default();
+            let request = proto::PublishBatchesRequest {
+                task_id: first_task_id,
+                worker_id,
+                batch: bytes,
+            };
+            tokio::select! {
+                sent = tx.send(request) => {
+                    if sent.is_err() {
+                        // The request stream is gone; the call's result says why.
+                        break;
+                    }
+                }
+                result = &mut call => return publish_ended(&task_id, result),
+            }
+        }
+        drop(tx);
+        drop(output_rx);
+        publish_ended(&task_id, call.await);
+    }
+}
+
+fn publish_ended(
+    task_id: &str,
+    result: Result<tonic::Response<proto::PublishBatchesResponse>, tonic::Status>,
+) {
+    match result {
+        Ok(_) => debug!("task {} output stream closed", task_id),
+        Err(status) => warn!(
+            "task {} output stream ended by the node: {}",
+            task_id, status
+        ),
+    }
+}
+
 /// Runs one task in its own tokio task and reports how it ended. Once `ct` is cancelled the
-/// task has `grace` to return before it is aborted. A task stopped because its session ended
-/// reports nothing: the node treats the session end as the worker being lost and reschedules
-/// the task.
+/// task has `grace` to return before it is aborted. A task that returns on its own reports its
+/// end only after its emitted batches reached the node. A task stopped because its session
+/// ended reports nothing: the node treats the session end as the worker being lost and
+/// reschedules the task.
 #[allow(clippy::too_many_arguments)]
 async fn supervise(
     task_id: String,
+    publisher: Publisher,
     function: Arc<dyn TaskFunction>,
     ctx: TaskContext,
     channels: TaskChannels,
@@ -307,16 +408,14 @@ async fn supervise(
     done_tx: mpsc::UnboundedSender<String>,
 ) {
     let TaskChannels {
-        mut output_rx,
+        output_rx,
         mut input_tx,
     } = channels;
 
     let run_ct = ct.clone();
     let mut handle = tokio::spawn(async move { function.run(ctx, args, run_ct).await });
 
-    // Task data streams are not wired up yet: discard output so `emit` does not block. This
-    // ends once the task's context is dropped.
-    tokio::spawn(async move { while output_rx.recv().await.is_some() {} });
+    let mut publishing = tokio::spawn(publisher.run(output_rx));
 
     let result = tokio::select! {
         result = &mut handle => Some(result),
@@ -333,6 +432,17 @@ async fn supervise(
         }
     };
     drop(input_tx);
+
+    // Batches emitted before the task returned on its own still go to the node; a stopped
+    // task's are dropped.
+    if ct.is_cancelled() {
+        publishing.abort();
+    } else {
+        tokio::select! {
+            _ = &mut publishing => {}
+            _ = ct.cancelled() => publishing.abort(),
+        }
+    }
 
     let (state, error) = match result {
         Some(Ok(Ok(()))) => (TaskState::Finished, None),

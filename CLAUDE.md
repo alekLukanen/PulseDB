@@ -3,6 +3,9 @@
 Rust (edition 2021) crate `pulse`. It contains a tonic/gRPC "PulseDB" database worker (binary `main`)
 and a `pulse_worker` client worker that connects to it over the `PulseWorker.WorkerSession`
 bidirectional control stream (registration, heartbeats, `StartTask`/`StopTask`, task status).
+Each running task sends its emitted batches over a `PulseWorker.PublishBatches` client stream
+(first message carries `task_id` and `worker_id`); the node publishes them into the deployment's
+exchange, awaiting each publish before reading the next message (backpressure).
 
 The agreed v1 design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); follow it for v1 work.
 
@@ -15,7 +18,8 @@ The agreed v1 design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); follow 
 - `src/pulse_db/scheduler/` - worker registry (`registry.rs`: connected workers, their functions,
   persisted-signature checks, `StartTask`/`StopTask`, task status) and the task scheduler
   (`task_scheduler.rs`: create/drop/list deployments, placement, restarts with backoff,
-  rescheduling on worker loss, task lifecycle events)
+  rescheduling on worker loss, task lifecycle events, deployment exchanges, `task_output` for
+  validating `PublishBatches` streams)
 - `src/pulse_db/exchange/` - per-deployment `Exchange` trait, `InMemoryExchange` (bounded
   blocking/lossy subscribers) and the `ExchangeRegistry` keyed by deployment name
 - `src/pulse_worker/` - client worker (`worker/session.rs` runs one `WorkerSession`)

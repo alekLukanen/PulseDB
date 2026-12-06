@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use arrow::datatypes::SchemaRef;
 use thiserror::Error;
 use tokio::sync::{broadcast, Notify};
 use tokio::time::Instant;
@@ -12,6 +13,7 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::pulse_db::catalog::{self, Catalog, CatalogError, TaskState, TaskUpdate};
+use crate::pulse_db::exchange::{Exchange, ExchangeRegistry};
 use crate::pulse_db::rpc::v1::convert::TaskState as ReportedState;
 use crate::pulse_db::scheduler::convert::{scalar_to_catalog, signature_from_catalog};
 use crate::pulse_db::scheduler::registry::{RegistryError, RegistryEvent, WorkerRegistry};
@@ -79,8 +81,26 @@ pub enum SchedulerError {
         expected: Vec<ArgType>,
         actual: Vec<ArgType>,
     },
+    #[error("task {task_id} is not running on worker {worker_id}")]
+    TaskNotRunning { task_id: Uuid, worker_id: Uuid },
+    #[error("function {0} has no output schema")]
+    NoOutputSchema(String),
+    #[error("deployment {0} has no exchange")]
+    NoExchange(String),
     #[error("catalog error: {0}")]
     Catalog(#[from] CatalogError),
+}
+
+/// Where a running task's output goes; see [`TaskScheduler::task_output`].
+#[derive(Clone)]
+pub struct TaskOutput {
+    pub deployment: String,
+    /// The function's output schema; published batches must have its fields.
+    pub output_schema: SchemaRef,
+    pub exchange: Arc<dyn Exchange>,
+    /// Cancelled once the task stops running on the worker (it finished, failed or was
+    /// stopped, its worker was lost, or its deployment was dropped).
+    pub stopped: CancellationToken,
 }
 
 /// A task lifecycle change on a worker.
@@ -133,10 +153,22 @@ struct TaskEntry {
     started_at: Option<Instant>,
     /// When a `Failed` task becomes `Pending` again.
     retry_at: Option<Instant>,
+    /// Set while the task runs on a worker; cancelled when it stops running there.
+    running: Option<CancellationToken>,
+}
+
+impl TaskEntry {
+    /// Marks the task as no longer running on its worker.
+    fn stop_running(&mut self) {
+        if let Some(ct) = self.running.take() {
+            ct.cancel();
+        }
+    }
 }
 
 struct DeploymentEntry {
     function: String,
+    output_schema: Option<SchemaRef>,
     tasks: Vec<Uuid>,
 }
 
@@ -151,6 +183,7 @@ struct State {
 struct Inner {
     registry: WorkerRegistry,
     catalog: Arc<Catalog>,
+    exchanges: Arc<ExchangeRegistry>,
     config: SchedulerConfig,
     state: Mutex<State>,
     events: broadcast::Sender<TaskEvent>,
@@ -167,13 +200,20 @@ pub struct TaskScheduler {
 }
 
 impl TaskScheduler {
-    pub fn new(registry: WorkerRegistry, catalog: Arc<Catalog>, config: SchedulerConfig) -> Self {
+    /// Each deployment gets an exchange in `exchanges` while it exists.
+    pub fn new(
+        registry: WorkerRegistry,
+        catalog: Arc<Catalog>,
+        exchanges: Arc<ExchangeRegistry>,
+        config: SchedulerConfig,
+    ) -> Self {
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
         let registry_events = registry.subscribe();
         Self {
             inner: Arc::new(Inner {
                 registry,
                 catalog,
+                exchanges,
                 config,
                 state: Mutex::new(State::default()),
                 events,
@@ -183,14 +223,19 @@ impl TaskScheduler {
         }
     }
 
+    /// The deployments' exchanges, keyed by deployment name.
+    pub fn exchanges(&self) -> &Arc<ExchangeRegistry> {
+        &self.inner.exchanges
+    }
+
     /// Receives every task event emitted after this call.
     pub fn subscribe(&self) -> broadcast::Receiver<TaskEvent> {
         self.inner.events.subscribe()
     }
 
-    /// Creates a deployment of `function` with one task per entry of `task_args`. The function
-    /// must have a signature in the catalog and every arg list must match its arg types. The
-    /// tasks start `Pending` and are placed by [`TaskScheduler::run`].
+    /// Creates a deployment of `function` with one task per entry of `task_args`, and its
+    /// exchange. The function must have a signature in the catalog and every arg list must match
+    /// its arg types. The tasks start `Pending` and are placed by [`TaskScheduler::run`].
     pub fn create_deployment(
         &self,
         name: &str,
@@ -269,6 +314,7 @@ impl TaskScheduler {
                     failures: 0,
                     started_at: None,
                     retry_at: None,
+                    running: None,
                 },
             );
         }
@@ -276,9 +322,13 @@ impl TaskScheduler {
             name.to_string(),
             DeploymentEntry {
                 function: function.to_string(),
+                output_schema: sig.output_schema.clone(),
                 tasks: ids,
             },
         );
+        if let Err(err) = self.inner.exchanges.create(name) {
+            warn!("exchange of deployment {}: {}", name, err);
+        }
         let info = deployment_info(&state, name).expect("deployment was just inserted");
         drop(state);
         info!(
@@ -291,8 +341,9 @@ impl TaskScheduler {
         Ok(info)
     }
 
-    /// Sends `StopTask` for every running task of the deployment and removes it from the
-    /// catalog. Its function's signature is forgotten if nothing else uses it.
+    /// Sends `StopTask` for every running task of the deployment, closes and removes its
+    /// exchange and removes it from the catalog. Its function's signature is forgotten if
+    /// nothing else uses it.
     pub fn drop_deployment(&self, name: &str) -> Result<(), SchedulerError> {
         let mut state = self.lock();
         let known = state.deployments.contains_key(name);
@@ -307,9 +358,10 @@ impl TaskScheduler {
         }
         if let Some(entry) = state.deployments.remove(name) {
             for task_id in entry.tasks {
-                let Some(task) = state.tasks.remove(&task_id) else {
+                let Some(mut task) = state.tasks.remove(&task_id) else {
                     continue;
                 };
+                task.stop_running();
                 let Some(worker_id) = task.worker else {
                     continue;
                 };
@@ -325,6 +377,7 @@ impl TaskScheduler {
                 });
             }
         }
+        self.inner.exchanges.remove(name);
         drop(state);
         info!("dropped deployment {}", name);
         self.inner.registry.forget_unused_signatures();
@@ -343,6 +396,43 @@ impl TaskScheduler {
 
     pub fn deployment(&self, name: &str) -> Option<DeploymentInfo> {
         deployment_info(&self.lock(), name)
+    }
+
+    /// The output target of a task that is running on `worker_id`, for its `PublishBatches`
+    /// stream.
+    pub fn task_output(
+        &self,
+        worker_id: Uuid,
+        task_id: Uuid,
+    ) -> Result<TaskOutput, SchedulerError> {
+        let state = self.lock();
+        let not_running = || SchedulerError::TaskNotRunning { task_id, worker_id };
+        let task = state.tasks.get(&task_id).ok_or_else(not_running)?;
+        let stopped = match &task.running {
+            Some(ct) if task.state == TaskState::Running && task.worker == Some(worker_id) => {
+                ct.clone()
+            }
+            _ => return Err(not_running()),
+        };
+        let deployment = state
+            .deployments
+            .get(&task.deployment)
+            .ok_or_else(not_running)?;
+        let output_schema = deployment
+            .output_schema
+            .clone()
+            .ok_or_else(|| SchedulerError::NoOutputSchema(deployment.function.clone()))?;
+        let exchange = self
+            .inner
+            .exchanges
+            .get(&task.deployment)
+            .ok_or_else(|| SchedulerError::NoExchange(task.deployment.clone()))?;
+        Ok(TaskOutput {
+            deployment: task.deployment.clone(),
+            output_schema,
+            exchange,
+            stopped,
+        })
     }
 
     /// Places pending tasks, restarts failed ones and reschedules tasks of lost workers until
@@ -442,6 +532,7 @@ impl TaskScheduler {
                 task.state = TaskState::Pending;
                 task.worker = None;
                 task.started_at = None;
+                task.stop_running();
                 moved.push((*task_id, task.deployment.clone()));
             }
         }
@@ -506,6 +597,7 @@ impl TaskScheduler {
         }
         task.worker = None;
         task.started_at = None;
+        task.stop_running();
         let event = TaskEvent::Stopped {
             deployment: task.deployment.clone(),
             task_id,
@@ -577,6 +669,7 @@ impl TaskScheduler {
                         task.state = TaskState::Running;
                         task.worker = Some(worker.id);
                         task.started_at = Some(now);
+                        task.running = Some(CancellationToken::new());
                         info!(
                             "task {} of {} placed on worker {}",
                             task_id, task.deployment, worker.id

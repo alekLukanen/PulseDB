@@ -168,6 +168,25 @@ pub mod db_message {
 }
 #[allow(clippy::all)]
 #[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct PublishBatchesRequest {
+    /// uuid of the task. Required in the first message, ignored after it.
+    #[prost(string, tag = "1")]
+    pub task_id: ::prost::alloc::string::String,
+    /// uuid the worker got in Registered. Required in the first message, ignored after it.
+    #[prost(string, tag = "2")]
+    pub worker_id: ::prost::alloc::string::String,
+    /// Arrow IPC stream bytes holding one record batch with the function's output schema.
+    /// Empty means the message carries no batch.
+    #[prost(bytes = "vec", tag = "3")]
+    pub batch: ::prost::alloc::vec::Vec<u8>,
+}
+#[allow(clippy::all)]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct PublishBatchesResponse {}
+#[allow(clippy::all)]
+#[derive(serde::Serialize, serde::Deserialize)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
 pub enum ArgType {
@@ -360,6 +379,35 @@ pub mod pulse_worker_client {
                 .insert(GrpcMethod::new("pulse.PulseWorker", "WorkerSession"));
             self.inner.streaming(req, path, codec).await
         }
+        /// One call per running task: its output batches go into the deployment's exchange. The node
+        /// reads the next message only after the previous batch is published, so a slow exchange
+        /// slows the task. The node ends the call when the task stops or its deployment is dropped.
+        pub async fn publish_batches(
+            &mut self,
+            request: impl tonic::IntoStreamingRequest<
+                Message = super::PublishBatchesRequest,
+            >,
+        ) -> std::result::Result<
+            tonic::Response<super::PublishBatchesResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/pulse.PulseWorker/PublishBatches",
+            );
+            let mut req = request.into_streaming_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("pulse.PulseWorker", "PublishBatches"));
+            self.inner.client_streaming(req, path, codec).await
+        }
     }
 }
 /// Generated server implementations.
@@ -387,6 +435,16 @@ pub mod pulse_worker_server {
             request: tonic::Request<tonic::Streaming<super::WorkerMessage>>,
         ) -> std::result::Result<
             tonic::Response<Self::WorkerSessionStream>,
+            tonic::Status,
+        >;
+        /// One call per running task: its output batches go into the deployment's exchange. The node
+        /// reads the next message only after the previous batch is published, so a slow exchange
+        /// slows the task. The node ends the call when the task stops or its deployment is dropped.
+        async fn publish_batches(
+            &self,
+            request: tonic::Request<tonic::Streaming<super::PublishBatchesRequest>>,
+        ) -> std::result::Result<
+            tonic::Response<super::PublishBatchesResponse>,
             tonic::Status,
         >;
     }
@@ -510,6 +568,53 @@ pub mod pulse_worker_server {
                                 max_encoding_message_size,
                             );
                         let res = grpc.streaming(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/pulse.PulseWorker/PublishBatches" => {
+                    #[allow(non_camel_case_types)]
+                    struct PublishBatchesSvc<T: PulseWorker>(pub Arc<T>);
+                    impl<
+                        T: PulseWorker,
+                    > tonic::server::ClientStreamingService<super::PublishBatchesRequest>
+                    for PublishBatchesSvc<T> {
+                        type Response = super::PublishBatchesResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<
+                                tonic::Streaming<super::PublishBatchesRequest>,
+                            >,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as PulseWorker>::publish_batches(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = PublishBatchesSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.client_streaming(method, req).await;
                         Ok(res)
                     };
                     Box::pin(fut)

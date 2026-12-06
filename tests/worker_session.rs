@@ -290,10 +290,11 @@ async fn start_task_runs_and_stop_task_cancels() {
     let id = wait_for_worker(&db.registry, "w1").await;
     let mut events = db.registry.subscribe();
 
-    // Runs to completion.
+    // Runs to completion. It emits nothing: the task is not part of a deployment, so the node
+    // would reject its output stream.
     let task = uuid::Uuid::new_v4();
     db.registry
-        .start_task(id, task, "dep", "counter", &[ScalarValue::Int64(100)])
+        .start_task(id, task, "dep", "counter", &[ScalarValue::Int64(0)])
         .unwrap();
     assert_eq!(
         next_status(&mut events, task).await,
