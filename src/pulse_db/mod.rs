@@ -3,3 +3,4 @@ pub mod db;
 pub mod exchange;
 pub mod rpc;
 pub mod scheduler;
+pub mod sql;

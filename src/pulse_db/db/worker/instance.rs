@@ -12,13 +12,16 @@ use crate::{
         db::worker::config::WorkerConfig,
         exchange::ExchangeRegistry,
         rpc::v1::{
-            proto::pulse::pulse_worker_server::PulseWorkerServer,
-            server::worker::PulseWorkerService,
+            proto::pulse::{
+                pulse_client_server::PulseClientServer, pulse_worker_server::PulseWorkerServer,
+            },
+            server::{client::PulseClientService, worker::PulseWorkerService},
         },
         scheduler::{
             registry::WorkerRegistry,
             task_scheduler::{SchedulerConfig, TaskScheduler},
         },
+        sql::SqlEngine,
     },
 };
 
@@ -93,6 +96,13 @@ impl Worker {
         .max_decoding_message_size(5 * 1024 * 1024)
         .max_encoding_message_size(5 * 1024 * 1024);
 
+        let pulse_client = PulseClientServer::new(PulseClientService::new(
+            SqlEngine::new(self.scheduler.clone(), self.catalog.clone()),
+            ct.clone(),
+        ))
+        .max_decoding_message_size(5 * 1024 * 1024)
+        .max_encoding_message_size(5 * 1024 * 1024);
+
         let scheduler = self.scheduler.clone();
         let scheduler_ct = ct.child_token();
         let run_ct = scheduler_ct.clone();
@@ -102,6 +112,7 @@ impl Worker {
 
         let served = Server::builder()
             .add_service(pulse_worker)
+            .add_service(pulse_client)
             .serve_with_shutdown(addr, ct.cancelled())
             .await;
 
