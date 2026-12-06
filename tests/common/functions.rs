@@ -5,6 +5,7 @@
 //! - `echo()` emits every batch inserted into it unchanged (input and output schema
 //!   [`record_schema`]).
 //! - `fail()` returns an error right away.
+//! - `idle(period)` takes an `Interval` and runs until cancelled without emitting.
 //! - `never_reads()` accepts inserts ([`record_schema`]) but never reads them, and runs until
 //!   cancelled.
 
@@ -23,12 +24,13 @@ pub const COUNTER_COLUMN: &str = "n";
 /// Error message of `fail`.
 pub const FAIL_MESSAGE: &str = "fail always fails";
 
-/// The four standard functions.
+/// The standard functions.
 pub fn all() -> Vec<Arc<dyn TaskFunction>> {
     vec![
         Arc::new(Counter),
         Arc::new(Echo),
         Arc::new(Fail),
+        Arc::new(Idle),
         Arc::new(NeverReads),
     ]
 }
@@ -160,6 +162,37 @@ impl TaskFunction for Fail {
         _ct: CancellationToken,
     ) -> Result<(), TaskError> {
         Err(TaskError::Failed(FAIL_MESSAGE.into()))
+    }
+}
+
+/// `idle(period)`: takes an `Interval` and runs until cancelled without emitting.
+pub struct Idle;
+
+#[tonic::async_trait]
+impl TaskFunction for Idle {
+    fn name(&self) -> &str {
+        "idle"
+    }
+    fn arg_types(&self) -> Vec<ArgType> {
+        vec![ArgType::Interval]
+    }
+    fn output_schema(&self) -> Option<SchemaRef> {
+        None
+    }
+    fn input_schema(&self) -> Option<SchemaRef> {
+        None
+    }
+    async fn run(
+        &self,
+        _ctx: TaskContext,
+        args: Vec<ScalarValue>,
+        ct: CancellationToken,
+    ) -> Result<(), TaskError> {
+        if !matches!(args.as_slice(), [ScalarValue::Interval(_)]) {
+            return Err(TaskError::InvalidArgs("idle expects an interval".into()));
+        }
+        ct.cancelled().await;
+        Ok(())
     }
 }
 
