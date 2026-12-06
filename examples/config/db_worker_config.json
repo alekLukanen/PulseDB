@@ -7,5 +7,6 @@
   "exchange_subscriber_buffer_batches": 16,
   "restart_backoff_base_ms": 1000,
   "restart_backoff_max_ms": 60000,
-  "task_input_buffer_batches": 16
+  "task_input_buffer_batches": 16,
+  "insert_timeout_ms": 30000
 }

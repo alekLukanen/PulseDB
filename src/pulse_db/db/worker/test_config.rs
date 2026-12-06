@@ -91,3 +91,20 @@ fn restart_backoff_defaults_and_validation() {
         Err(WorkerConfigError::RestartBackoffBaseIsZero)
     ));
 }
+
+#[test]
+fn insert_timeout_defaults_to_30s_and_rejects_zero() {
+    let mut config: WorkerConfig = serde_json::from_str(
+        r#"{"log_level": "INFO", "server_address": "0.0.0.0:7001", "data_dir": "data"}"#,
+    )
+    .unwrap();
+    assert_eq!(config.insert_timeout_ms, 30000);
+    assert_eq!(config.insert_timeout(), std::time::Duration::from_secs(30));
+    config.validate().unwrap();
+
+    config.insert_timeout_ms = 0;
+    assert!(matches!(
+        config.validate(),
+        Err(WorkerConfigError::InsertTimeoutIsZero)
+    ));
+}

@@ -104,6 +104,26 @@ impl TestDb {
         restart_backoff_max_ms: u64,
         task_input_buffer_batches: usize,
     ) -> Self {
+        Self::start_with_input(
+            heartbeat_interval_ms,
+            heartbeat_missed_limit,
+            restart_backoff_base_ms,
+            restart_backoff_max_ms,
+            task_input_buffer_batches,
+            30000,
+        )
+        .await
+    }
+
+    /// Like [`TestDb::start_with_input_buffer`], with `insert_timeout_ms` set.
+    pub async fn start_with_input(
+        heartbeat_interval_ms: u64,
+        heartbeat_missed_limit: u32,
+        restart_backoff_base_ms: u64,
+        restart_backoff_max_ms: u64,
+        task_input_buffer_batches: usize,
+        insert_timeout_ms: u64,
+    ) -> Self {
         let ctx = TestContext::new();
         // Bind port 0 and hand the listener to the node, so parallel tests never race for a
         // port between probing it and binding it.
@@ -121,6 +141,7 @@ impl TestDb {
             restart_backoff_base_ms,
             restart_backoff_max_ms,
             task_input_buffer_batches,
+            insert_timeout_ms,
         })
         .expect("create db");
         let registry = db.registry().clone();
@@ -253,6 +274,10 @@ pub struct HarnessConfig {
     pub restart_backoff_max_ms: u64,
     pub max_tasks: u32,
     pub task_stop_grace_ms: u64,
+    /// Per-task input queue size, in batches.
+    pub task_input_buffer_batches: usize,
+    /// One-shot insert timeout.
+    pub insert_timeout_ms: u64,
 }
 
 impl Default for HarnessConfig {
@@ -265,6 +290,8 @@ impl Default for HarnessConfig {
             restart_backoff_max_ms: 60000,
             max_tasks: 8,
             task_stop_grace_ms: 1000,
+            task_input_buffer_batches: 16,
+            insert_timeout_ms: 30000,
         }
     }
 }
@@ -290,11 +317,13 @@ impl Harness {
 
     /// Starts a node and the workers, and waits until every worker is connected.
     pub async fn start_with(config: HarnessConfig) -> Self {
-        let db = TestDb::start_with_backoff(
+        let db = TestDb::start_with_input(
             config.heartbeat_interval_ms,
             config.heartbeat_missed_limit,
             config.restart_backoff_base_ms,
             config.restart_backoff_max_ms,
+            config.task_input_buffer_batches,
+            config.insert_timeout_ms,
         )
         .await;
         let workers: Vec<TestWorker> = (0..config.workers)

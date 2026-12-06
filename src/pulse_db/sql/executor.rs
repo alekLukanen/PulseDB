@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use arrow::array::{ArrayRef, StringArray, UInt32Array, UInt64Array};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
@@ -16,6 +17,7 @@ use crate::pulse_db::catalog::{Catalog, CatalogError, Clock, SystemClock, TaskSt
 use crate::pulse_db::scheduler::task_scheduler::{SchedulerError, TaskScheduler};
 use crate::pulse_db::sql::deploy::{convert_args, DeployError, DeploymentDropHook, NoDependents};
 use crate::pulse_db::sql::expr::EvalContext;
+use crate::pulse_db::sql::insert::{values_batch, InsertError, DEFAULT_INSERT_TIMEOUT};
 use crate::pulse_db::sql::live_tail::DeploymentSources;
 use crate::pulse_db::sql::parser::{parse_statement, split_statements, ParseError, Statement};
 use crate::pulse_db::sql::planner::{plan_select, PlanError, SourceRef, SourceRegistry};
@@ -45,6 +47,8 @@ pub enum SqlError {
     Deploy(#[from] DeployError),
     #[error("{0}")]
     Plan(#[from] PlanError),
+    #[error("{0}")]
+    Insert(#[from] InsertError),
     #[error("statement cancelled")]
     Cancelled,
     #[error("result receiver closed")]
@@ -59,6 +63,7 @@ pub struct SqlEngine {
     drop_hook: Arc<dyn DeploymentDropHook>,
     sources: SourceRegistry,
     clock: Arc<dyn Clock>,
+    insert_timeout: Duration,
 }
 
 impl SqlEngine {
@@ -76,12 +81,20 @@ impl SqlEngine {
             drop_hook: Arc::new(NoDependents),
             sources,
             clock: Arc::new(SystemClock),
+            insert_timeout: DEFAULT_INSERT_TIMEOUT,
         }
     }
 
     /// Replaces the clock `now()` is read from (the system clock by default).
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = clock;
+        self
+    }
+
+    /// Sets how long a one-shot `insert ... values` may wait for input queue space (30s by
+    /// default).
+    pub fn with_insert_timeout(mut self, timeout: Duration) -> Self {
+        self.insert_timeout = timeout;
         self
     }
 
@@ -134,6 +147,17 @@ impl SqlEngine {
                 return send(out, ct, SqlOutput::Status(status)).await;
             }
             Statement::Select(query) => return self.select(&query, out, ct).await,
+            Statement::Insert {
+                deployment,
+                columns,
+                rows,
+            } => {
+                let count = self
+                    .insert(&deployment, columns.as_deref(), &rows, ct)
+                    .await?;
+                let status = format!("inserted {count} row(s) into deploy.{deployment}");
+                return send(out, ct, SqlOutput::Status(status)).await;
+            }
         };
         send(out, ct, SqlOutput::Schema(batch.schema())).await?;
         if batch.num_rows() > 0 {
@@ -208,6 +232,37 @@ impl SqlEngine {
         self.scheduler
             .create_deployment(name, function, vec![values])?;
         Ok(())
+    }
+
+    /// `insert into deploy.<deployment> [(columns)] values ...`: builds one batch with the
+    /// function's input schema and queues it for the next running task, round-robin. Returns
+    /// the number of rows once the batch is queued (not processed). Waits while the queue is
+    /// full, up to the insert timeout; errors right away if no task is running.
+    async fn insert(
+        &self,
+        deployment: &str,
+        columns: Option<&[String]>,
+        rows: &[Vec<sqlparser::ast::Expr>],
+        ct: &CancellationToken,
+    ) -> Result<usize, SqlError> {
+        let router = self.scheduler.deployment_input(deployment)?;
+        let schema = router
+            .input_schema()
+            .cloned()
+            .ok_or_else(|| SchedulerError::NoInputSchema(deployment.to_string()))?;
+        let batch = values_batch(deployment, &schema, columns, rows)?;
+        let count = batch.num_rows();
+        tokio::select! {
+            _ = ct.cancelled() => Err(SqlError::Cancelled),
+            sent = tokio::time::timeout(self.insert_timeout, router.send(batch)) => match sent {
+                Ok(sent) => sent.map(|()| count).map_err(|e| InsertError::from(e).into()),
+                Err(_) => Err(InsertError::Timeout {
+                    deployment: deployment.to_string(),
+                    timeout: self.insert_timeout,
+                }
+                .into()),
+            },
+        }
     }
 
     /// `drop deploy name`: stops the tasks, closes and removes the exchange, removes the

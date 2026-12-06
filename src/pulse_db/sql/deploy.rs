@@ -70,8 +70,8 @@ pub fn arg_type_name(t: ArgType) -> &'static str {
     }
 }
 
-/// A literal argument expression.
-enum Literal {
+/// A literal expression.
+pub(crate) enum Literal {
     Int(i64),
     Float(f64),
     Str(String),
@@ -81,7 +81,7 @@ enum Literal {
 }
 
 impl Literal {
-    fn kind(&self) -> &'static str {
+    pub(crate) fn kind(&self) -> &'static str {
         match self {
             Literal::Int(_) => "integer",
             Literal::Float(_) => "float",
@@ -162,7 +162,7 @@ fn convert_arg(
 }
 
 /// The literal `expr` is, if it is one.
-fn literal(expr: &Expr) -> Option<Literal> {
+pub(crate) fn literal(expr: &Expr) -> Option<Literal> {
     match expr {
         Expr::Nested(inner) => literal(inner),
         Expr::Value(v) => match &v.value {

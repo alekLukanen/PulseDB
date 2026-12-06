@@ -35,8 +35,13 @@ The agreed v1 design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); follow 
   also fills in the hidden `__commit_seq`/`__commit_ts` columns, defined in `hidden.rs`; table
   columns cannot use those names); `drop_table` removes the table from the catalog and deletes its directory
 - `src/pulse_db/sql/` - statement dispatch for `ExecuteSql`: `parser.rs` (statement splitting and
-  the hand-written parser: `show deployments`, `show tasks`, `deploy f(args) as name` and
-  `drop deploy name`, with args parsed by sqlparser; `select` is parsed by sqlparser), `deploy.rs` (literal arg checking and
+  the hand-written parser: `show deployments`, `show tasks`, `deploy f(args) as name`,
+  `drop deploy name` and `insert into deploy.<name> [(cols)] values ...` (other insert sources,
+  such as `select`, are rejected naming the source), with args and values parsed by sqlparser;
+  `select` is parsed by sqlparser), `insert.rs` (builds the one batch of an `insert ... values`
+  against the function's `input_schema`: columns by name, omitted nullable columns null, literals
+  converted to the column types; the executor sends it through the deployment's `InputRouter`
+  with `insert_timeout_ms`), `deploy.rs` (literal arg checking and
   conversion against the function signature, and the `DeploymentDropHook` that `drop deploy`
   calls to stop dependent streaming queries; default `NoDependents`) and `executor.rs`
   (`SqlEngine`: runs statements in order, stops at the first error); `expr.rs` evaluates sqlparser
@@ -101,7 +106,8 @@ The db worker listens on `0.0.0.0:7001`; the client connects to `http://127.0.0.
 with `log_level` (`DEBUG|INFO|WARN|ERROR`) and `server_address`. The db worker also takes `data_dir`,
 `heartbeat_interval_ms` (default 5000), `heartbeat_missed_limit` (default 3),
 `exchange_subscriber_buffer_batches` (default 16), `restart_backoff_base_ms` (default 1000),
-`restart_backoff_max_ms` (default 60000) and `task_input_buffer_batches` (default 16); the client takes
+`restart_backoff_max_ms` (default 60000), `task_input_buffer_batches` (default 16) and
+`insert_timeout_ms` (default 30000, one-shot insert timeout); the client takes
 `name`, `max_tasks` (default 8) and `task_stop_grace_ms` (default 10000).
 Stop either with Ctrl-C. If the session drops, the client stops its tasks and reconnects with
 exponential backoff (1s doubling, capped at 30s); a rejected registration ends `Worker::run` with an error.

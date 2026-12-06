@@ -175,3 +175,74 @@ fn reserved_names_are_rejected() {
         Err(ParseError::ReservedName("__x".into()))
     );
 }
+
+#[test]
+fn parses_insert_values() {
+    assert_eq!(
+        parse_statement("INSERT INTO Deploy.Echo (ID, \"Msg\") VALUES (1, 'a'), (2, null)"),
+        Ok(Statement::Insert {
+            deployment: "echo".into(),
+            columns: Some(vec!["id".into(), "Msg".into()]),
+            rows: vec![vec![expr("1"), expr("'a'")], vec![expr("2"), expr("null")]],
+        })
+    );
+    assert_eq!(
+        parse_statement("insert into deploy.e values (-1)"),
+        Ok(Statement::Insert {
+            deployment: "e".into(),
+            columns: None,
+            rows: vec![vec![expr("-1")]],
+        })
+    );
+}
+
+#[test]
+fn insert_target_must_be_a_deployment() {
+    for sql in [
+        "insert into t values (1)",
+        "insert into other.t values (1)",
+        "insert into a.deploy.t values (1)",
+    ] {
+        assert!(
+            matches!(parse_statement(sql), Err(ParseError::InsertTarget(_))),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn insert_select_names_the_unsupported_source() {
+    let err = parse_statement("insert into deploy.x (id) select id from deploy.y").unwrap_err();
+    assert_eq!(
+        err,
+        ParseError::InsertSource("select ... from deploy.y".into())
+    );
+    assert_eq!(
+        err.to_string(),
+        "insert from select ... from deploy.y is not supported yet: only insert ... values is"
+    );
+    let err = parse_statement("insert into deploy.x select * from batch(deploy.y, 10, '1 second')")
+        .unwrap_err();
+    assert!(
+        matches!(&err, ParseError::InsertSource(s) if s.contains("batch(deploy.y")),
+        "{err}"
+    );
+    let err = parse_statement("insert into deploy.x (select * from t)").unwrap_err();
+    assert_eq!(err, ParseError::InsertSource("select ... from t".into()));
+}
+
+#[test]
+fn malformed_inserts_are_syntax_errors() {
+    for sql in [
+        "insert deploy.x values (1)",
+        "insert into deploy.x values",
+        "insert into deploy.x values (1) extra",
+        "insert into deploy.x (a values (1)",
+    ] {
+        assert!(
+            matches!(parse_statement(sql), Err(ParseError::Syntax(_))),
+            "{sql}: {:?}",
+            parse_statement(sql)
+        );
+    }
+}
