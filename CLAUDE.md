@@ -23,7 +23,10 @@ The agreed v1 design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); follow 
 - `src/pulse_db/exchange/` - per-deployment `Exchange` trait, `InMemoryExchange` (bounded
   blocking/lossy subscribers) and the `ExchangeRegistry` keyed by deployment name
 - `src/pulse_db/sql/` - statement dispatch for `ExecuteSql`: `parser.rs` (statement splitting and
-  the hand-written parser; only `show deployments` / `show tasks` so far) and `executor.rs`
+  the hand-written parser: `show deployments`, `show tasks`, `deploy f(args) as name` and
+  `drop deploy name`, with args parsed by sqlparser), `deploy.rs` (literal arg checking and
+  conversion against the function signature, and the `DeploymentDropHook` that `drop deploy`
+  calls to stop dependent streaming queries; default `NoDependents`) and `executor.rs`
   (`SqlEngine`: runs statements in order, stops at the first error)
 - `src/pulse_db/rpc/v1/server/` - `worker.rs` serves `PulseWorker`, `client.rs` serves
   `PulseClient.ExecuteSql` (streams schema/batch Arrow IPC bytes, status and error messages)
@@ -31,7 +34,7 @@ The agreed v1 design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); follow 
 - `src/bin/pulse_cli.rs` - CLI (`--address`, plus `--sql-file` or a REPL)
 - `src/pulse_worker/` - client worker (`worker/session.rs` runs one `WorkerSession`)
 - `tests/` - end-to-end tests with an in-process node and workers (harness in `tests/common/`:
-  `Harness` starts a node, N workers with the standard test functions in `functions.rs` and a
+  `Harness` starts a node, N workers with the standard test functions in `functions.rs` (`counter`, `echo`, `fail`, `idle`, `never_reads`) and a
   `pulse_client`; `wait_until` polls instead of sleeping)
 - `src/pkg/` - tokio helpers, Arrow IPC helpers (`arrow_ipc`), shared test utilities (`test_utils`)
 - `proto/v1/pulse.proto` - gRPC service definition

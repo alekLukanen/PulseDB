@@ -13,7 +13,8 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::pulse_db::catalog::{Catalog, CatalogError, TaskState};
-use crate::pulse_db::scheduler::task_scheduler::TaskScheduler;
+use crate::pulse_db::scheduler::task_scheduler::{SchedulerError, TaskScheduler};
+use crate::pulse_db::sql::deploy::{convert_args, DeployError, DeploymentDropHook, NoDependents};
 use crate::pulse_db::sql::parser::{parse_statement, split_statements, ParseError, Statement};
 
 /// One item of a statement's result.
@@ -33,6 +34,10 @@ pub enum SqlError {
     Arrow(#[from] ArrowError),
     #[error("catalog error: {0}")]
     Catalog(#[from] CatalogError),
+    #[error("{0}")]
+    Scheduler(#[from] SchedulerError),
+    #[error("{0}")]
+    Deploy(#[from] DeployError),
     #[error("statement cancelled")]
     Cancelled,
     #[error("result receiver closed")]
@@ -44,11 +49,23 @@ pub enum SqlError {
 pub struct SqlEngine {
     scheduler: TaskScheduler,
     catalog: Arc<Catalog>,
+    drop_hook: Arc<dyn DeploymentDropHook>,
 }
 
 impl SqlEngine {
+    /// An engine whose `drop deploy` hook is [`NoDependents`].
     pub fn new(scheduler: TaskScheduler, catalog: Arc<Catalog>) -> Self {
-        Self { scheduler, catalog }
+        Self {
+            scheduler,
+            catalog,
+            drop_hook: Arc::new(NoDependents),
+        }
+    }
+
+    /// Replaces the hook `drop deploy` calls to stop dependent streaming queries.
+    pub fn with_drop_hook(mut self, hook: Arc<dyn DeploymentDropHook>) -> Self {
+        self.drop_hook = hook;
+        self
     }
 
     /// Runs the `;`-separated statements of `sql` in order, sending their results to `out`.
@@ -79,11 +96,54 @@ impl SqlEngine {
         let batch = match statement {
             Statement::ShowDeployments => show_deployments(&self.deployments()?)?,
             Statement::ShowTasks => show_tasks(&self.deployments()?)?,
+            Statement::Deploy {
+                function,
+                args,
+                name,
+            } => {
+                self.deploy(&function, &args, &name)?;
+                let status = format!("deployed {function} as {name}");
+                return send(out, ct, SqlOutput::Status(status)).await;
+            }
+            Statement::DropDeploy { name } => {
+                self.drop_deploy(&name)?;
+                let status = format!("dropped deployment {name}");
+                return send(out, ct, SqlOutput::Status(status)).await;
+            }
         };
         send(out, ct, SqlOutput::Schema(batch.schema())).await?;
         if batch.num_rows() > 0 {
             send(out, ct, SqlOutput::Batch(batch)).await?;
         }
+        Ok(())
+    }
+
+    /// `deploy function(args) as name`: a one-task deployment. The function must be registered
+    /// by a connected worker and the args must be literals matching its signature.
+    fn deploy(
+        &self,
+        function: &str,
+        args: &[sqlparser::ast::Expr],
+        name: &str,
+    ) -> Result<(), SqlError> {
+        let signature = self
+            .scheduler
+            .registry()
+            .workers()
+            .into_iter()
+            .find_map(|w| w.functions.into_iter().find(|f| f.name == function))
+            .ok_or_else(|| DeployError::UnknownFunction(function.to_string()))?;
+        let values = convert_args(function, &signature.arg_types, args)?;
+        self.scheduler
+            .create_deployment(name, function, vec![values])?;
+        Ok(())
+    }
+
+    /// `drop deploy name`: stops the tasks, closes and removes the exchange, removes the
+    /// deployment from the catalog, then lets the hook stop dependent streaming queries.
+    fn drop_deploy(&self, name: &str) -> Result<(), SqlError> {
+        self.scheduler.drop_deployment(name)?;
+        self.drop_hook.deployment_dropped(name);
         Ok(())
     }
 

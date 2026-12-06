@@ -223,6 +223,11 @@ impl TaskScheduler {
         }
     }
 
+    /// The registry of connected workers.
+    pub fn registry(&self) -> &WorkerRegistry {
+        &self.inner.registry
+    }
+
     /// The deployments' exchanges, keyed by deployment name.
     pub fn exchanges(&self) -> &Arc<ExchangeRegistry> {
         &self.inner.exchanges
