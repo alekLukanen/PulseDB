@@ -2,14 +2,22 @@
 
 pub mod deploy;
 pub mod executor;
+pub mod expr;
 pub mod parser;
+pub mod projection;
 
 pub use deploy::{DeployError, DeploymentDropHook, NoDependents};
 pub use executor::{SqlEngine, SqlError, SqlOutput};
+pub use expr::{evaluate, EvalContext, ExprError};
+pub use projection::{filter_batch, filter_mask, Projection};
 
 #[cfg(test)]
 mod test_deploy;
 #[cfg(test)]
 mod test_executor;
 #[cfg(test)]
+mod test_expr;
+#[cfg(test)]
 mod test_parser;
+#[cfg(test)]
+mod test_projection;
