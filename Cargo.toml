@@ -50,5 +50,8 @@ tonic = { version = "0.14.9", features = ["transport", "router"] }
 tonic-prost = "0.14.9"
 tokio-stream = "0.1.19"
 
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["test-util"] }
+
 [build-dependencies]
 tonic-prost-build = "0.14.9"

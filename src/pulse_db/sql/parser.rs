@@ -5,7 +5,7 @@ use sqlparser::ast::{Expr, Ident, Query};
 use sqlparser::dialect::GenericDialect;
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError};
-use sqlparser::tokenizer::Token;
+use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
 use thiserror::Error;
 
 #[derive(Debug, Error, PartialEq)]
@@ -141,6 +141,50 @@ pub fn parse_statement(sql: &str) -> Result<Statement, ParseError> {
     }
 }
 
+/// Parses `sql` with sqlparser's generic dialect, also accepting underscores between the
+/// digits of a number (`10_000`), which the generic dialect does not. Underscores are kept in
+/// the number's text.
+pub fn parse_sql(sql: &str) -> Result<Vec<sqlparser::ast::Statement>, ParseError> {
+    let dialect = GenericDialect {};
+    let tokens = Tokenizer::new(&dialect, sql)
+        .tokenize_with_location()
+        .map_err(ParserError::from)?;
+    Ok(Parser::new(&dialect)
+        .with_tokens_with_locations(merge_number_underscores(tokens))
+        .parse_statements()?)
+}
+
+/// The generic dialect tokenizes `10_000` as the number `10` followed by the word `_000`;
+/// joins such pairs back into one number.
+fn merge_number_underscores(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let mut merged: Vec<TokenWithSpan> = Vec::with_capacity(tokens.len());
+    for token in tokens {
+        if let (Some(prev), Token::Word(word)) = (merged.last_mut(), &token.token) {
+            if let Token::Number(text, long) = &prev.token {
+                if !*long
+                    && word.quote_style.is_none()
+                    && text.ends_with(|c: char| c.is_ascii_digit())
+                    && is_digit_groups(&word.value)
+                {
+                    prev.token = Token::Number(format!("{text}{}", word.value), false);
+                    prev.span = prev.span.union(&token.span);
+                    continue;
+                }
+            }
+        }
+        merged.push(token);
+    }
+    merged
+}
+
+/// Whether `s` is one or more `_<digits>` groups, as in `_000_000`.
+fn is_digit_groups(s: &str) -> bool {
+    s.starts_with('_')
+        && s.split('_')
+            .skip(1)
+            .all(|group| !group.is_empty() && group.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// `deploy <function>(<expr>, ...) as <name>`; the args are parsed by sqlparser.
 fn parse_deploy(sql: &str) -> Result<Statement, ParseError> {
     let dialect = GenericDialect {};
@@ -210,7 +254,7 @@ fn expect_end(parser: &mut Parser) -> Result<(), ParseError> {
 
 /// An identifier as a name: unquoted identifiers are lowercased; names starting with `__` are
 /// reserved. String literals are not names.
-fn name(ident: Ident) -> Result<String, ParseError> {
+pub(crate) fn name(ident: Ident) -> Result<String, ParseError> {
     let name = match ident.quote_style {
         None => ident.value.to_lowercase(),
         Some('\'') => {

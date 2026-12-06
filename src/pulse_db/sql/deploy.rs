@@ -201,7 +201,7 @@ fn number(text: &str, negative: bool) -> Option<Literal> {
 }
 
 /// The value of an `interval '...'` literal; `None` if it is not a literal.
-fn interval_value(interval: &Interval) -> Option<Result<IntervalMonthDayNano, String>> {
+pub(crate) fn interval_value(interval: &Interval) -> Option<Result<IntervalMonthDayNano, String>> {
     if interval.last_field.is_some()
         || interval.leading_precision.is_some()
         || interval.fractional_seconds_precision.is_some()
