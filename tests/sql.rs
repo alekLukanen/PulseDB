@@ -185,3 +185,55 @@ async fn unsupported_statement_returns_an_error_and_stops() {
 
     db.stop().await;
 }
+
+#[tokio::test]
+async fn select_reads_a_table_snapshot() {
+    let db = TestDb::start(HEARTBEAT_MS, MISSED_LIMIT).await;
+    let client = connect(db.url.clone()).await.unwrap();
+
+    let schema = Arc::new(arrow::datatypes::Schema::new(vec![
+        arrow::datatypes::Field::new("id", DataType::Int64, false),
+    ]));
+    db.storage.create_table("t", schema.clone(), true).unwrap();
+    for ids in [vec![1i64, 2, 3], vec![4, 5], vec![6]] {
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(arrow::array::Int64Array::from(ids))],
+        )
+        .unwrap();
+        db.storage.commit("t", &[batch]).await.unwrap();
+    }
+
+    let results = client
+        .execute("select id from t where id > 1 limit 4;")
+        .await
+        .unwrap()
+        .collect_all()
+        .await
+        .unwrap();
+    assert_eq!(column_names(expect_schema(&results[0])), ["id"]);
+    let ids: Vec<i64> = results[1..]
+        .iter()
+        .flat_map(|r| {
+            expect_batch(r)
+                .column(0)
+                .as_primitive::<arrow::datatypes::Int64Type>()
+                .values()
+                .to_vec()
+        })
+        .collect();
+    assert_eq!(ids, [2, 3, 4, 5]);
+
+    match client
+        .execute("select * from nope;")
+        .await
+        .unwrap()
+        .collect_all()
+        .await
+    {
+        Err(ClientError::Sql(message)) => assert_eq!(message, "unknown source: nope"),
+        other => panic!("expected an sql error, got {other:?}"),
+    }
+
+    db.stop().await;
+}

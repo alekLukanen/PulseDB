@@ -12,6 +12,7 @@ use crate::pulse_db::catalog::Catalog;
 use crate::pulse_db::exchange::{ExchangeRegistry, DEFAULT_SUBSCRIBER_BUFFER_BATCHES};
 use crate::pulse_db::scheduler::registry::WorkerRegistry;
 use crate::pulse_db::scheduler::task_scheduler::{SchedulerConfig, TaskScheduler};
+use crate::pulse_db::storage::TableStorage;
 use crate::pulse_worker::function::{ArgType, FunctionSignature, ScalarValue};
 
 struct Fixture {
@@ -43,7 +44,8 @@ impl Fixture {
             Arc::new(ExchangeRegistry::new(DEFAULT_SUBSCRIBER_BUFFER_BATCHES)),
             SchedulerConfig::default(),
         );
-        let engine = SqlEngine::new(scheduler.clone(), catalog.clone());
+        let storage = Arc::new(TableStorage::new(catalog.clone()).unwrap());
+        let engine = SqlEngine::new(scheduler.clone(), storage.clone());
         Self {
             _ctx: ctx,
             registry,

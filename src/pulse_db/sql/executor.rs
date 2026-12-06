@@ -18,7 +18,9 @@ use crate::pulse_db::sql::deploy::{convert_args, DeployError, DeploymentDropHook
 use crate::pulse_db::sql::expr::EvalContext;
 use crate::pulse_db::sql::live_tail::DeploymentSources;
 use crate::pulse_db::sql::parser::{parse_statement, split_statements, ParseError, Statement};
-use crate::pulse_db::sql::planner::{plan_select, PlanError, SourceRegistry};
+use crate::pulse_db::sql::planner::{plan_select, PlanError, SourceRef, SourceRegistry};
+use crate::pulse_db::sql::table_source::TableSources;
+use crate::pulse_db::storage::TableStorage;
 
 /// One item of a statement's result.
 #[derive(Debug, Clone, PartialEq)]
@@ -60,10 +62,13 @@ pub struct SqlEngine {
 }
 
 impl SqlEngine {
-    /// An engine whose `drop deploy` hook is [`NoDependents`].
-    /// `select` queries can read `deploy.<name>` (live tails).
-    pub fn new(scheduler: TaskScheduler, catalog: Arc<Catalog>) -> Self {
+    /// An engine whose `drop deploy` hook is [`NoDependents`]. `select` queries can read
+    /// tables in `storage` (snapshots) and `deploy.<name>` (live tails). The catalog is the
+    /// storage's catalog.
+    pub fn new(scheduler: TaskScheduler, storage: Arc<TableStorage>) -> Self {
+        let catalog = storage.catalog().clone();
         let sources = SourceRegistry::new()
+            .with_tables(Arc::new(TableSources::new(storage)))
             .with_deployments(Arc::new(DeploymentSources::new(scheduler.clone())));
         Self {
             scheduler,
@@ -137,7 +142,9 @@ impl SqlEngine {
         Ok(())
     }
 
-    /// `select ... from <source> [where ...] [limit n]`. For `deploy.<name>` this is a live
+    /// `select ... from <source> [where ...] [limit n]`. For a table this is a snapshot of the
+    /// commits it has when the query starts, with `now()` fixed for the query. For
+    /// `deploy.<name>` this is a live
     /// tail: it streams rows until the limit is reached, `ct` is cancelled or the deployment is
     /// dropped, with `now()` evaluated once per incoming batch. If batches were dropped because
     /// the consumer was slow, the result ends with a `Status` reporting how many. The source
@@ -153,9 +160,14 @@ impl SqlEngine {
             _ = ct.cancelled() => return Err(SqlError::Cancelled),
             planned = plan_select(query, &self.sources, ctx) => planned?,
         };
-        let clock = self.clock.clone();
-        let mut pipeline =
-            planned.with_context_fn(Box::new(move || EvalContext::new(clock.now_micros())));
+        // `now()` is evaluated once per snapshot query and once per incoming batch for streams.
+        let mut pipeline = match planned.source_ref() {
+            SourceRef::Table { .. } => planned,
+            _ => {
+                let clock = self.clock.clone();
+                planned.with_context_fn(Box::new(move || EvalContext::new(clock.now_micros())))
+            }
+        };
         send(out, ct, SqlOutput::Schema(pipeline.schema().clone())).await?;
         loop {
             let batch = tokio::select! {

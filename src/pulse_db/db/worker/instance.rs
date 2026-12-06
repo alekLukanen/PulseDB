@@ -23,6 +23,7 @@ use crate::{
             task_scheduler::{SchedulerConfig, TaskScheduler},
         },
         sql::SqlEngine,
+        storage::{StorageError, TableStorage},
     },
 };
 
@@ -34,6 +35,8 @@ pub enum WorkerError {
     TransportError(#[from] tonic::transport::Error),
     #[error("catalog error: {0}")]
     CatalogError(#[from] CatalogError),
+    #[error("storage error: {0}")]
+    StorageError(#[from] StorageError),
     #[error("failed to bind {addr}: {source}")]
     BindError {
         addr: SocketAddr,
@@ -44,6 +47,7 @@ pub enum WorkerError {
 pub struct Worker {
     config: WorkerConfig,
     catalog: Arc<Catalog>,
+    storage: Arc<TableStorage>,
     registry: WorkerRegistry,
     scheduler: TaskScheduler,
 }
@@ -52,6 +56,7 @@ impl Worker {
     /// Loads the catalog from `config.data_dir`.
     pub fn new(config: WorkerConfig) -> Result<Self, WorkerError> {
         let catalog = Arc::new(Catalog::load(&config.data_dir)?);
+        let storage = Arc::new(TableStorage::new(catalog.clone())?);
         let registry = WorkerRegistry::with_catalog(catalog.clone());
         let exchanges = Arc::new(ExchangeRegistry::new(
             config.exchange_subscriber_buffer_batches,
@@ -68,6 +73,7 @@ impl Worker {
         Ok(Self {
             config,
             catalog,
+            storage,
             registry,
             scheduler,
         })
@@ -75,6 +81,11 @@ impl Worker {
 
     pub fn catalog(&self) -> &Arc<Catalog> {
         &self.catalog
+    }
+
+    /// Parquet table storage rooted at `config.data_dir`.
+    pub fn storage(&self) -> &Arc<TableStorage> {
+        &self.storage
     }
 
     /// Deployments and their tasks; placement runs while [`Worker::run`] runs.
@@ -122,7 +133,7 @@ impl Worker {
         .max_encoding_message_size(5 * 1024 * 1024);
 
         let pulse_client = PulseClientServer::new(PulseClientService::new(
-            SqlEngine::new(self.scheduler.clone(), self.catalog.clone()),
+            SqlEngine::new(self.scheduler.clone(), self.storage.clone()),
             ct.clone(),
         ))
         .max_decoding_message_size(5 * 1024 * 1024)
