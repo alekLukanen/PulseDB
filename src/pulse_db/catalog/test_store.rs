@@ -314,3 +314,83 @@ fn failed_save_leaves_state_unchanged() {
     let reloaded = Catalog::load(dir).unwrap();
     assert_eq!(reloaded.snapshot().unwrap(), catalog.snapshot().unwrap());
 }
+
+#[test]
+fn drop_function_if_unused_keeps_functions_in_use() {
+    let ctx = TestContext::new();
+    let catalog = Catalog::load(ctx.temp_dir()).unwrap();
+    catalog.register_function(function("gen")).unwrap();
+    catalog.create_deployment(deployment("d")).unwrap();
+    assert!(!catalog.drop_function_if_unused("gen").unwrap());
+    assert!(catalog.function("gen").unwrap().is_some());
+
+    catalog.drop_deployment("d").unwrap();
+    assert!(catalog.drop_function_if_unused("gen").unwrap());
+    assert!(catalog.function("gen").unwrap().is_none());
+    assert!(!catalog.drop_function_if_unused("gen").unwrap());
+    let reloaded = Catalog::load(ctx.temp_dir()).unwrap();
+    assert!(reloaded.function("gen").unwrap().is_none());
+}
+
+#[test]
+fn create_deployment_with_function_records_both() {
+    let ctx = TestContext::new();
+    let catalog = Catalog::load(ctx.temp_dir()).unwrap();
+    catalog
+        .create_deployment_with_function(function("gen"), deployment("d"))
+        .unwrap();
+    assert_eq!(catalog.function("gen").unwrap().unwrap(), function("gen"));
+    assert!(catalog.deployment("d").unwrap().is_some());
+
+    // Same signature again is fine; a different one is rejected and changes nothing.
+    catalog
+        .create_deployment_with_function(function("gen"), deployment("e"))
+        .unwrap();
+    let mut different = function("gen");
+    different.arg_types = vec![ArgType::Bool];
+    assert!(matches!(
+        catalog.create_deployment_with_function(different, deployment("f")),
+        Err(CatalogError::FunctionSignatureConflict(_))
+    ));
+    assert!(matches!(
+        catalog.create_deployment_with_function(function("gen"), deployment("d")),
+        Err(CatalogError::DeploymentExists(_))
+    ));
+    assert_eq!(catalog.snapshot().unwrap().deployments.len(), 2);
+}
+
+#[test]
+fn update_tasks_sets_state_and_worker() {
+    let ctx = TestContext::new();
+    let catalog = Catalog::load(ctx.temp_dir()).unwrap();
+    let d = deployment("d");
+    let pending = d.tasks[1].task_id;
+    catalog.create_deployment(d).unwrap();
+    catalog
+        .update_tasks(&[
+            TaskUpdate {
+                deployment: "d".to_string(),
+                task_id: pending,
+                state: TaskState::Running,
+                worker: Some("w".to_string()),
+            },
+            // Unknown deployment and task are ignored.
+            TaskUpdate {
+                deployment: "missing".to_string(),
+                task_id: pending,
+                state: TaskState::Failed,
+                worker: None,
+            },
+            TaskUpdate {
+                deployment: "d".to_string(),
+                task_id: Uuid::new_v4(),
+                state: TaskState::Failed,
+                worker: None,
+            },
+        ])
+        .unwrap();
+    let reloaded = Catalog::load(ctx.temp_dir()).unwrap();
+    let task = reloaded.deployment("d").unwrap().unwrap().tasks[1].clone();
+    assert_eq!(task.state, TaskState::Running);
+    assert_eq!(task.worker.as_deref(), Some("w"));
+}

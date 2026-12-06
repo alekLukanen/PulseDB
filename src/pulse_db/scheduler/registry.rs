@@ -6,10 +6,12 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use thiserror::Error;
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
-use tracing::info;
+use tracing::{info, warn};
 
+use crate::pulse_db::catalog::Catalog;
 use crate::pulse_db::rpc::v1::convert::{scalar_to_proto, TaskState};
 use crate::pulse_db::rpc::v1::proto::pulse as proto;
+use crate::pulse_db::scheduler::convert::{signature_from_catalog, signature_to_catalog};
 use crate::pulse_worker::function::{FunctionSignature, ScalarValue};
 
 /// Capacity of the registry event channel. Slow subscribers miss events (see
@@ -40,6 +42,8 @@ pub enum RegistryError {
         expected: Vec<crate::pulse_worker::function::ArgType>,
         actual: Vec<crate::pulse_worker::function::ArgType>,
     },
+    #[error("catalog error: {0}")]
+    Catalog(String),
 }
 
 /// Something that happened in the registry.
@@ -82,10 +86,15 @@ struct WorkerEntry {
 }
 
 /// Connected workers, their functions and running tasks. Cheap to clone.
+///
+/// With a catalog, registered function signatures are persisted in it, registrations are also
+/// checked against the persisted signatures, and a signature is forgotten once no deployment
+/// uses it and no connected worker advertises it.
 #[derive(Clone)]
 pub struct WorkerRegistry {
     workers: Arc<Mutex<HashMap<uuid::Uuid, WorkerEntry>>>,
     events: broadcast::Sender<RegistryEvent>,
+    catalog: Option<Arc<Catalog>>,
 }
 
 impl Default for WorkerRegistry {
@@ -114,7 +123,20 @@ impl WorkerRegistry {
         Self {
             workers: Arc::new(Mutex::new(HashMap::new())),
             events,
+            catalog: None,
         }
+    }
+
+    /// A registry that persists and checks function signatures in `catalog`.
+    pub fn with_catalog(catalog: Arc<Catalog>) -> Self {
+        Self {
+            catalog: Some(catalog),
+            ..Self::new()
+        }
+    }
+
+    pub fn catalog(&self) -> Option<&Arc<Catalog>> {
+        self.catalog.as_ref()
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<uuid::Uuid, WorkerEntry>> {
@@ -132,8 +154,9 @@ impl WorkerRegistry {
     }
 
     /// Adds a worker and returns its new id. Rejects the registration if a function name is
-    /// empty or repeated, or a connected worker registered the same name with a different
-    /// signature. `session_ct` is cancelled when the worker is removed or disconnected.
+    /// empty or repeated, or a connected worker or the catalog has the same name with a
+    /// different signature. New signatures are persisted in the catalog. `session_ct` is
+    /// cancelled when the worker is removed or disconnected.
     pub fn register(
         &self,
         name: String,
@@ -167,6 +190,9 @@ impl WorkerRegistry {
                     }
                 }
             }
+            if let Some(catalog) = &self.catalog {
+                persist_signatures(catalog, &by_name)?;
+            }
             workers.insert(
                 id,
                 WorkerEntry {
@@ -192,9 +218,37 @@ impl WorkerRegistry {
                 entry.session_ct.cancel();
                 info!("worker {} ({}) lost", entry.name, worker_id);
                 self.emit(RegistryEvent::WorkerLost { worker_id });
+                self.forget_unused_signatures();
                 true
             }
             None => false,
+        }
+    }
+
+    /// Drops every catalog signature that no deployment uses and no connected worker
+    /// advertises. Does nothing without a catalog.
+    pub fn forget_unused_signatures(&self) {
+        let Some(catalog) = &self.catalog else {
+            return;
+        };
+        // Holding the registry lock keeps registrations out while signatures are dropped.
+        let workers = self.lock();
+        let names: Vec<String> = match catalog.snapshot() {
+            Ok(state) => state.functions.into_keys().collect(),
+            Err(err) => {
+                warn!("cannot read catalog functions: {}", err);
+                return;
+            }
+        };
+        for name in names {
+            if workers.values().any(|w| w.functions.contains_key(&name)) {
+                continue;
+            }
+            match catalog.drop_function_if_unused(&name) {
+                Ok(true) => info!("forgot the signature of function {}", name),
+                Ok(false) => {}
+                Err(err) => warn!("cannot forget function {}: {}", name, err),
+            }
         }
     }
 
@@ -296,6 +350,34 @@ impl WorkerRegistry {
             error,
         });
     }
+}
+
+/// Rejects signatures that conflict with the catalog, then records the new ones.
+fn persist_signatures(
+    catalog: &Catalog,
+    functions: &HashMap<String, FunctionSignature>,
+) -> Result<(), RegistryError> {
+    let mut new = Vec::new();
+    for (name, sig) in functions {
+        match catalog
+            .function(name)
+            .map_err(|e| RegistryError::Catalog(e.to_string()))?
+        {
+            Some(existing) if !same_signature(&signature_from_catalog(&existing), sig) => {
+                return Err(RegistryError::SignatureConflict {
+                    function: name.clone(),
+                });
+            }
+            Some(_) => {}
+            None => new.push(sig),
+        }
+    }
+    for sig in new {
+        catalog
+            .register_function(signature_to_catalog(sig))
+            .map_err(|e| RegistryError::Catalog(e.to_string()))?;
+    }
+    Ok(())
 }
 
 fn info_of(id: uuid::Uuid, w: &WorkerEntry) -> WorkerInfo {

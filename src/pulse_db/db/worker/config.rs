@@ -43,6 +43,10 @@ pub enum WorkerConfigError {
     HeartbeatMissedLimitIsZero,
     #[error("exchange_subscriber_buffer_batches must be greater than zero")]
     ExchangeSubscriberBufferIsZero,
+    #[error("restart_backoff_base_ms must be greater than zero")]
+    RestartBackoffBaseIsZero,
+    #[error("restart_backoff_max_ms must be at least restart_backoff_base_ms")]
+    RestartBackoffMaxBelowBase,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,6 +74,12 @@ pub struct WorkerConfig {
     /// Per-subscriber exchange queue size, in batches.
     #[serde(default = "default_exchange_subscriber_buffer_batches")]
     pub exchange_subscriber_buffer_batches: usize,
+    /// Delay before a failed task is restarted the first time; doubles per failure.
+    #[serde(default = "default_restart_backoff_base_ms")]
+    pub restart_backoff_base_ms: u64,
+    /// Cap on the restart delay. A task that runs this long resets its backoff.
+    #[serde(default = "default_restart_backoff_max_ms")]
+    pub restart_backoff_max_ms: u64,
 }
 
 fn default_heartbeat_interval_ms() -> u64 {
@@ -82,6 +92,14 @@ fn default_heartbeat_missed_limit() -> u32 {
 
 fn default_exchange_subscriber_buffer_batches() -> usize {
     crate::pulse_db::exchange::DEFAULT_SUBSCRIBER_BUFFER_BATCHES
+}
+
+fn default_restart_backoff_base_ms() -> u64 {
+    1000
+}
+
+fn default_restart_backoff_max_ms() -> u64 {
+    60000
 }
 
 impl WorkerConfig {
@@ -108,11 +126,25 @@ impl WorkerConfig {
         if self.exchange_subscriber_buffer_batches == 0 {
             return Err(WorkerConfigError::ExchangeSubscriberBufferIsZero);
         }
+        if self.restart_backoff_base_ms == 0 {
+            return Err(WorkerConfigError::RestartBackoffBaseIsZero);
+        }
+        if self.restart_backoff_max_ms < self.restart_backoff_base_ms {
+            return Err(WorkerConfigError::RestartBackoffMaxBelowBase);
+        }
         Ok(())
     }
 
     pub fn heartbeat_interval(&self) -> std::time::Duration {
         std::time::Duration::from_millis(self.heartbeat_interval_ms)
+    }
+
+    pub fn restart_backoff_base(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.restart_backoff_base_ms)
+    }
+
+    pub fn restart_backoff_max(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.restart_backoff_max_ms)
     }
 
     pub fn log_level(&self) -> tracing::Level {

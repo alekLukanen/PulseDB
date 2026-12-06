@@ -130,6 +130,21 @@ impl Catalog {
         })
     }
 
+    /// Drop a function signature unless a deployment uses it. Returns `true` if it was dropped,
+    /// `false` if it is in use or not recorded.
+    pub fn drop_function_if_unused(&self, name: &str) -> Result<bool, CatalogError> {
+        let mut guard = self.lock()?;
+        if !guard.functions.contains_key(name)
+            || guard.deployments.values().any(|d| d.function == name)
+        {
+            return Ok(false);
+        }
+        self.commit(&mut guard, |state| {
+            state.functions.remove(name);
+            Ok(true)
+        })
+    }
+
     pub fn drop_function(&self, name: &str) -> Result<Function, CatalogError> {
         self.mutate(|state| {
             state
@@ -149,6 +164,55 @@ impl Catalog {
             state
                 .deployments
                 .insert(deployment.name.clone(), deployment);
+            Ok(())
+        })
+    }
+
+    /// Create a deployment and record its function's signature in one mutation, so the
+    /// signature cannot be forgotten in between. A different signature under the same name is
+    /// rejected.
+    pub fn create_deployment_with_function(
+        &self,
+        function: Function,
+        deployment: Deployment,
+    ) -> Result<(), CatalogError> {
+        self.mutate(|state| {
+            if state.deployments.contains_key(&deployment.name) {
+                return Err(CatalogError::DeploymentExists(deployment.name));
+            }
+            match state.functions.get(&function.name) {
+                Some(existing) if *existing != function => {
+                    return Err(CatalogError::FunctionSignatureConflict(function.name));
+                }
+                Some(_) => {}
+                None => {
+                    state.functions.insert(function.name.clone(), function);
+                }
+            }
+            state
+                .deployments
+                .insert(deployment.name.clone(), deployment);
+            Ok(())
+        })
+    }
+
+    /// Set the state and worker of several tasks in one mutation. Updates for deployments or
+    /// tasks that are not in the catalog are ignored.
+    pub fn update_tasks(&self, updates: &[TaskUpdate]) -> Result<(), CatalogError> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        self.mutate(|state| {
+            for update in updates {
+                let task = state
+                    .deployments
+                    .get_mut(&update.deployment)
+                    .and_then(|d| d.tasks.iter_mut().find(|t| t.task_id == update.task_id));
+                if let Some(task) = task {
+                    task.state = update.state;
+                    task.worker = update.worker.clone();
+                }
+            }
             Ok(())
         })
     }
