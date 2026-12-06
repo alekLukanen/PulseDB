@@ -70,6 +70,10 @@ impl<S: BatchSource + ?Sized> BatchSource for Box<S> {
     fn next_batch(&mut self) -> BoxFuture<'_, Result<Option<RecordBatch>, PlanError>> {
         (**self).next_batch()
     }
+
+    fn dropped_batches(&self) -> u64 {
+        (**self).dropped_batches()
+    }
 }
 
 /// The `from` relation of a query.

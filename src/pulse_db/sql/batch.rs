@@ -176,6 +176,10 @@ impl BatchSource for SubscriberSource {
     fn next_batch(&mut self) -> BoxFuture<'_, Result<Option<RecordBatch>, PlanError>> {
         Box::pin(async move { Ok(self.subscriber.next().await) })
     }
+
+    fn dropped_batches(&self) -> u64 {
+        self.subscriber.dropped_batches()
+    }
 }
 
 /// A cancel-safe [`BatchSource`] over an mpsc channel of batches.
@@ -245,6 +249,11 @@ impl<S: BatchSource> Windower<S> {
     /// The schema of every window's batches (the source's).
     pub fn schema(&self) -> SchemaRef {
         self.source.schema()
+    }
+
+    /// Batches the source dropped so far because its consumer was slow.
+    pub fn dropped_batches(&self) -> u64 {
+        self.source.dropped_batches()
     }
 
     /// Panics if `rows` is 0; [`BatchArgs`] guarantees it is not.

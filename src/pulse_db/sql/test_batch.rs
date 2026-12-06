@@ -326,3 +326,32 @@ async fn source_errors_are_returned_and_keep_the_open_window() {
     assert_eq!(ids(&window), vec![0, 1]);
     assert!(windower.next_window().await.unwrap().is_none());
 }
+
+/// A source that reports a fixed number of dropped batches.
+struct LossySource {
+    schema: SchemaRef,
+}
+
+impl BatchSource for LossySource {
+    fn schema(&self) -> SchemaRef {
+        self.schema.clone()
+    }
+
+    fn next_batch(&mut self) -> BoxFuture<'_, Result<Option<RecordBatch>, PlanError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn dropped_batches(&self) -> u64 {
+        3
+    }
+}
+
+#[test]
+fn dropped_batches_are_reported_through_a_boxed_source() {
+    let source: Box<dyn BatchSource> = Box::new(LossySource {
+        schema: batch(0..0).schema(),
+    });
+    assert_eq!(source.dropped_batches(), 3);
+    let windower = Windower::new(source, 10, 5 * SECOND);
+    assert_eq!(windower.dropped_batches(), 3);
+}
