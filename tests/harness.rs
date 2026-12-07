@@ -23,7 +23,10 @@ async fn harness_starts_and_runs_show_tasks() {
     assert_eq!(workers.len(), 2);
     for worker in &workers {
         let names: Vec<&str> = worker.functions.iter().map(|f| f.name.as_str()).collect();
-        assert_eq!(names, ["counter", "echo", "fail", "idle", "never_reads"]);
+        assert_eq!(
+            names,
+            ["counter", "echo", "fail", "idle", "never_reads", "tagged"]
+        );
     }
 
     let results = harness.sql("show tasks;").await;

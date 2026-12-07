@@ -38,12 +38,14 @@ The agreed v1 design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); follow 
   the hand-written parser: `show deployments|tasks|tables|queries`, `deploy f(args) as name`,
   `drop deploy name`, `drop table t`, `drop query <id>`, `insert into deploy.<name> [(cols)] values ...`,
   `insert into deploy.<name> [(cols)] select ...` (a streaming insert) and `create table t as (select ...)`, with
-  args, values and queries parsed by sqlparser; `select` is parsed by sqlparser), `insert.rs`
+  args, values and queries parsed by sqlparser; `select` is parsed by sqlparser, and a `select` whose only item is
+  `deploy(f(exprs), 'name')` becomes `SelectDeploy` with the projection replaced by `f`'s args), `insert.rs`
   (builds the one batch of an `insert ... values` against the function's `input_schema`: columns
   by name, omitted nullable columns null, literals converted to the column types; the executor
   sends it through the deployment's `InputRouter` with `insert_timeout_ms`; `InsertMapping` checks a
   streaming insert's output schema against the input schema when it is created and maps each batch onto it), `deploy.rs` (literal arg checking and
-  conversion against the function signature, and the `DeploymentDropHook` that `drop deploy`
+  conversion against the function signature, `convert_columns` for the per-row args of `select deploy(...)`
+  (all rows converted before one deployment with one task per row is created), and the `DeploymentDropHook` that `drop deploy`
   calls to stop dependent streaming queries; `SqlEngine` uses its `StreamingQueries`) and `executor.rs`
   (`SqlEngine`: runs statements in order, stops at the first error); `expr.rs` evaluates sqlparser
   `Expr`s over a `RecordBatch` with an `EvalContext` (holding `now` and `query_start_ts`), `projection.rs` has the
@@ -79,7 +81,7 @@ The agreed v1 design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); follow 
 - `src/bin/pulse_cli.rs` - CLI (`--address`, plus `--sql-file` or a REPL)
 - `src/pulse_worker/` - client worker (`worker/session.rs` runs one `WorkerSession`)
 - `tests/` - end-to-end tests with an in-process node and workers (harness in `tests/common/`:
-  `Harness` starts a node, N workers with the standard test functions in `functions.rs` (`counter`, `echo`, `fail`, `idle`, `never_reads`) and a
+  `Harness` starts a node, N workers with the standard test functions in `functions.rs` (`counter`, `echo`, `fail`, `idle`, `never_reads`, `tagged`) and a
   `pulse_client`; `wait_until` polls instead of sleeping)
 - `src/pkg/` - tokio helpers, Arrow IPC helpers (`arrow_ipc`), shared test utilities (`test_utils`)
 - `proto/v1/pulse.proto` - gRPC service definition

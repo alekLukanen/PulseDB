@@ -1,7 +1,10 @@
 //! Statement splitting and the small hand-written parser for statements sqlparser does not
 //! handle (see `docs/ARCHITECTURE.md` §10.1).
 
-use sqlparser::ast::{Expr, Ident, Query, SetExpr};
+use sqlparser::ast::{
+    Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectNamePart, Query,
+    SelectItem, SetExpr, Value,
+};
 use sqlparser::dialect::GenericDialect;
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError};
@@ -59,6 +62,15 @@ pub enum Statement {
     DropQuery { id: String },
     /// `select ...`, parsed by sqlparser; the planner checks it against the v1 subset.
     Select(Box<Query>),
+    /// `select deploy(<function>(<args>), '<name>') from <source> [where] [limit n]`: one
+    /// deployment with one task per selected row. `query` is the statement's query with the
+    /// projection replaced by the function's args (aliased `arg1`, `arg2`, ...), so planning it
+    /// yields one column per arg; the planner checks it against the v1 subset.
+    SelectDeploy {
+        function: String,
+        name: String,
+        query: Box<Query>,
+    },
     /// `insert into deploy.<deployment> [(columns)] values (...), ...`. The values are
     /// unchecked expressions; the executor requires literals matching the input schema.
     Insert {
@@ -257,9 +269,126 @@ fn parse_select(sql: &str) -> Result<Statement, ParseError> {
     let dialect = GenericDialect {};
     let mut statements = Parser::parse_sql(&dialect, sql)?;
     match (statements.pop(), statements.is_empty()) {
-        (Some(sqlparser::ast::Statement::Query(query)), true) => Ok(Statement::Select(query)),
+        (Some(sqlparser::ast::Statement::Query(query)), true) => select_deploy(query),
         _ => Err(ParseError::Unsupported(sql.to_string())),
     }
+}
+
+/// Turns `select deploy(f(args), 'name') from ...` into [`Statement::SelectDeploy`]; other
+/// queries are [`Statement::Select`]. `deploy(...)` anywhere but as the only select item is an
+/// error.
+fn select_deploy(mut query: Box<Query>) -> Result<Statement, ParseError> {
+    let SetExpr::Select(select) = query.body.as_mut() else {
+        return Ok(Statement::Select(query));
+    };
+    let deploy_calls = select
+        .projection
+        .iter()
+        .filter(|item| select_item_expr(item).is_some_and(is_deploy_call))
+        .count();
+    if deploy_calls == 0 {
+        return Ok(Statement::Select(query));
+    }
+    let [item] = select.projection.as_slice() else {
+        return Err(ParseError::Syntax(
+            "deploy(...) must be the only select item".to_string(),
+        ));
+    };
+    let Some(Expr::Function(deploy)) = select_item_expr(item) else {
+        return Err(ParseError::Syntax(
+            "deploy(...) must be the only select item".to_string(),
+        ));
+    };
+    let usage = || {
+        ParseError::Syntax(format!(
+            "expected deploy(<function>(<args>), '<name>'), found: {deploy}"
+        ))
+    };
+    let args = match &deploy.args {
+        FunctionArguments::List(list)
+            if list.duplicate_treatment.is_none() && list.clauses.is_empty() =>
+        {
+            unnamed_args(&list.args).ok_or_else(usage)?
+        }
+        _ => return Err(usage()),
+    };
+    if deploy.filter.is_some() || deploy.over.is_some() || !deploy.within_group.is_empty() {
+        return Err(usage());
+    }
+    let [Expr::Function(call), name_expr] = args.as_slice() else {
+        return Err(usage());
+    };
+    let name = match name_expr {
+        Expr::Value(v) => match &v.value {
+            Value::SingleQuotedString(name) => name.clone(),
+            _ => return Err(usage()),
+        },
+        _ => return Err(usage()),
+    };
+    if name.is_empty() {
+        return Err(ParseError::Syntax("deployment name is empty".to_string()));
+    }
+    if name.starts_with("__") {
+        return Err(ParseError::ReservedName(name));
+    }
+    let function = match call.name.0.as_slice() {
+        [ObjectNamePart::Identifier(ident)] => self::name(ident.clone())?,
+        _ => return Err(usage()),
+    };
+    let call_args = match &call.args {
+        FunctionArguments::None => Vec::new(),
+        FunctionArguments::List(list)
+            if list.duplicate_treatment.is_none() && list.clauses.is_empty() =>
+        {
+            unnamed_args(&list.args).ok_or_else(usage)?
+        }
+        _ => return Err(usage()),
+    };
+    if call.filter.is_some() || call.over.is_some() || !call.within_group.is_empty() {
+        return Err(usage());
+    }
+    select.projection = call_args
+        .into_iter()
+        .enumerate()
+        .map(|(i, expr)| SelectItem::ExprWithAlias {
+            expr,
+            alias: Ident::new(format!("arg{}", i + 1)),
+        })
+        .collect();
+    Ok(Statement::SelectDeploy {
+        function,
+        name,
+        query,
+    })
+}
+
+fn select_item_expr(item: &SelectItem) -> Option<&Expr> {
+    match item {
+        SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => Some(expr),
+        _ => None,
+    }
+}
+
+/// Whether `expr` is a call of the scalar function `deploy`.
+fn is_deploy_call(expr: &Expr) -> bool {
+    match expr {
+        Expr::Function(f) => matches!(
+            f.name.0.as_slice(),
+            [ObjectNamePart::Identifier(ident)]
+                if ident.quote_style.is_none() && ident.value.eq_ignore_ascii_case("deploy")
+        ),
+        _ => false,
+    }
+}
+
+/// The args as expressions, if they are all unnamed expressions.
+fn unnamed_args(args: &[FunctionArg]) -> Option<Vec<Expr>> {
+    args.iter()
+        .map(|arg| match arg {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => Some(expr.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// `insert into deploy.<name> [(col, ...)] values (expr, ...), ...`, or

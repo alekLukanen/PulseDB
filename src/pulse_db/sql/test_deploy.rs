@@ -123,3 +123,109 @@ fn non_literals_are_an_error() {
         );
     }
 }
+
+mod columns {
+    use std::sync::Arc;
+
+    use arrow::array::{
+        ArrayRef, BooleanArray, Float64Array, Int32Array, Int64Array, StringArray,
+        TimestampMicrosecondArray,
+    };
+    use arrow::datatypes::IntervalMonthDayNano;
+
+    use super::super::deploy::*;
+    use super::MINUTE_NANOS;
+    use crate::pulse_worker::function::{ArgType, ScalarValue};
+
+    fn strings(values: &[Option<&str>]) -> ArrayRef {
+        Arc::new(StringArray::from(values.to_vec()))
+    }
+
+    #[test]
+    fn converts_each_row_to_an_arg_list() {
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(Int32Array::from(vec![1, 2])),
+            Arc::new(Int64Array::from(vec![3, 4])),
+            strings(&[Some("a"), Some("b")]),
+            Arc::new(BooleanArray::from(vec![true, false])),
+            strings(&[Some("1 minute"), Some("2 minutes")]),
+            strings(&[Some("1970-01-01T00:00:01Z"), Some("1970-01-01T00:00:02Z")]),
+            Arc::new(TimestampMicrosecondArray::from(vec![5, 6]).with_timezone("UTC")),
+            Arc::new(Float64Array::from(vec![0.5, 1.5])),
+        ];
+        let types = [
+            ArgType::Int64,
+            ArgType::Float64,
+            ArgType::Utf8,
+            ArgType::Bool,
+            ArgType::Interval,
+            ArgType::Timestamp,
+            ArgType::Timestamp,
+            ArgType::Float64,
+        ];
+        let rows = convert_columns("f", &types, &columns, 1).unwrap();
+        let minutes = |m| ScalarValue::Interval(IntervalMonthDayNano::new(0, 0, m * MINUTE_NANOS));
+        assert_eq!(
+            rows,
+            vec![
+                vec![
+                    ScalarValue::Int64(1),
+                    ScalarValue::Float64(3.0),
+                    ScalarValue::Utf8("a".into()),
+                    ScalarValue::Bool(true),
+                    minutes(1),
+                    ScalarValue::Timestamp(1_000_000),
+                    ScalarValue::Timestamp(5),
+                    ScalarValue::Float64(0.5),
+                ],
+                vec![
+                    ScalarValue::Int64(2),
+                    ScalarValue::Float64(4.0),
+                    ScalarValue::Utf8("b".into()),
+                    ScalarValue::Bool(false),
+                    minutes(2),
+                    ScalarValue::Timestamp(2_000_000),
+                    ScalarValue::Timestamp(6),
+                    ScalarValue::Float64(1.5),
+                ],
+            ]
+        );
+    }
+
+    #[test]
+    fn bad_values_name_the_row() {
+        let err = convert_columns(
+            "f",
+            &[ArgType::Utf8, ArgType::Interval],
+            &[
+                strings(&[Some("a"), Some("b")]),
+                strings(&[Some("1 minute"), Some("soon")]),
+            ],
+            10,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().starts_with(
+                "row 11: argument 2 of f must be an interval, got invalid value soon: "
+            ),
+            "{err}"
+        );
+
+        let err =
+            convert_columns("f", &[ArgType::Utf8], &[strings(&[Some("a"), None])], 1).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "row 2: argument 1 of f must be a string, got null"
+        );
+
+        let err = convert_columns("f", &[ArgType::Int64], &[strings(&[Some("7")])], 1).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "row 1: argument 1 of f must be an integer, got Utf8 7"
+        );
+
+        let err = convert_columns("f", &[ArgType::Int64, ArgType::Int64], &[strings(&[])], 1)
+            .unwrap_err();
+        assert_eq!(err.to_string(), "function f expects 2 argument(s), got 1");
+    }
+}

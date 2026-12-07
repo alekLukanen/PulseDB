@@ -1,10 +1,16 @@
-//! Argument checking for `deploy f(args) as name` and the hook `drop deploy` calls (see
-//! `docs/ARCHITECTURE.md` §10.2 and §10.3).
+//! Argument checking for `deploy f(args) as name` and `select deploy(f(exprs), 'name') ...`,
+//! and the hook `drop deploy` calls (see `docs/ARCHITECTURE.md` §10.2 and §10.3).
 
+use arrow::array::{Array, ArrayRef, AsArray};
+use arrow::compute::cast;
 use arrow::compute::kernels::cast_utils::{
     parse_interval_month_day_nano, string_to_timestamp_nanos,
 };
-use arrow::datatypes::IntervalMonthDayNano;
+use arrow::datatypes::{
+    DataType, Float64Type, Int64Type, IntervalMonthDayNano, IntervalMonthDayNanoType, IntervalUnit,
+    TimeUnit, TimestampMicrosecondType,
+};
+use arrow::util::display::array_value_to_string;
 use sqlparser::ast::{Expr, Interval, UnaryOperator, Value};
 use thiserror::Error;
 
@@ -43,6 +49,13 @@ pub enum DeployError {
         actual: String,
         reason: String,
     },
+    #[error("row {row}: {source}")]
+    Row {
+        row: usize,
+        source: Box<DeployError>,
+    },
+    #[error("select deploy(...) for {0} selected no rows, so no deployment was created")]
+    NoRows(String),
 }
 
 /// Called after `drop deploy` removed a deployment, to stop the streaming queries that read
@@ -219,4 +232,155 @@ pub(crate) fn interval_value(interval: &Interval) -> Option<Result<IntervalMonth
         text = format!("{text} {field}");
     }
     Some(parse_interval_month_day_nano(&text).map_err(|e| e.to_string()))
+}
+
+/// Converts the evaluated args of `select deploy(function(exprs), ...)`, one column per arg,
+/// to one arg list per row. Every value must match `arg_types` as in [`convert_args`]:
+/// integers are accepted for floats, strings for intervals, and strings or integer
+/// microseconds for timestamps; nulls are rejected. `first_row` is the 1-based number of the
+/// first row, used in errors ([`DeployError::Row`]).
+pub fn convert_columns(
+    function: &str,
+    arg_types: &[ArgType],
+    columns: &[ArrayRef],
+    first_row: usize,
+) -> Result<Vec<Vec<ScalarValue>>, DeployError> {
+    if columns.len() != arg_types.len() {
+        return Err(DeployError::ArgCount {
+            function: function.to_string(),
+            expected: arg_types.len(),
+            actual: columns.len(),
+        });
+    }
+    let rows = columns.first().map_or(0, |c| c.len());
+    let mut values: Vec<Vec<ScalarValue>> = (0..rows)
+        .map(|_| Vec::with_capacity(columns.len()))
+        .collect();
+    for (i, (column, t)) in columns.iter().zip(arg_types).enumerate() {
+        let column_values = convert_column(function, i + 1, *t, column, first_row)?;
+        for (row, value) in values.iter_mut().zip(column_values) {
+            row.push(value);
+        }
+    }
+    Ok(values)
+}
+
+/// The values of one arg column, converted to `expected`.
+fn convert_column(
+    function: &str,
+    index: usize,
+    expected: ArgType,
+    column: &ArrayRef,
+    first_row: usize,
+) -> Result<Vec<ScalarValue>, DeployError> {
+    if column.is_empty() {
+        return Ok(Vec::new());
+    }
+    let data_type = column.data_type();
+    let row_error = |row: usize, source: DeployError| DeployError::Row {
+        row: first_row + row,
+        source: Box::new(source),
+    };
+    let type_error = |row: usize| {
+        let actual = if column.is_null(row) {
+            "null".to_string()
+        } else {
+            let value = array_value_to_string(column, row).unwrap_or_default();
+            format!("{data_type} {value}")
+        };
+        row_error(
+            row,
+            DeployError::ArgType {
+                function: function.to_string(),
+                index,
+                expected: arg_type_name(expected),
+                actual,
+            },
+        )
+    };
+    let invalid = |row: usize, reason: String| {
+        row_error(
+            row,
+            DeployError::InvalidValue {
+                function: function.to_string(),
+                index,
+                expected: arg_type_name(expected),
+                actual: array_value_to_string(column, row).unwrap_or_default(),
+                reason,
+            },
+        )
+    };
+    let is_string = matches!(
+        data_type,
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+    );
+    // The column cast to the canonical type of its kind, or `None` if `expected` does not
+    // accept it.
+    let target = match expected {
+        ArgType::Int64 if data_type.is_integer() => Some(DataType::Int64),
+        ArgType::Float64 if data_type.is_integer() || data_type.is_floating() => {
+            Some(DataType::Float64)
+        }
+        ArgType::Utf8 | ArgType::Interval | ArgType::Timestamp if is_string => Some(DataType::Utf8),
+        ArgType::Bool if *data_type == DataType::Boolean => Some(DataType::Boolean),
+        ArgType::Interval if matches!(data_type, DataType::Interval(_)) => {
+            Some(DataType::Interval(IntervalUnit::MonthDayNano))
+        }
+        ArgType::Timestamp if data_type.is_integer() => Some(DataType::Int64),
+        // Keeps the time zone, so the values stay UTC microseconds.
+        ArgType::Timestamp => match data_type {
+            DataType::Timestamp(_, tz) => {
+                Some(DataType::Timestamp(TimeUnit::Microsecond, tz.clone()))
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    let Some(target) = target else {
+        return Err(type_error(0));
+    };
+    let cast_column = cast(column, &target).map_err(|e| invalid(0, e.to_string()))?;
+    let mut values = Vec::with_capacity(column.len());
+    for row in 0..column.len() {
+        // A null in the source, or a value the cast could not represent.
+        if column.is_null(row) || cast_column.is_null(row) {
+            return Err(type_error(row));
+        }
+        let value = match (expected, &target) {
+            (ArgType::Int64, _) => {
+                ScalarValue::Int64(cast_column.as_primitive::<Int64Type>().value(row))
+            }
+            (ArgType::Float64, _) => {
+                ScalarValue::Float64(cast_column.as_primitive::<Float64Type>().value(row))
+            }
+            (ArgType::Utf8, _) => {
+                ScalarValue::Utf8(cast_column.as_string::<i32>().value(row).to_string())
+            }
+            (ArgType::Bool, _) => ScalarValue::Bool(cast_column.as_boolean().value(row)),
+            (ArgType::Interval, DataType::Utf8) => ScalarValue::Interval(
+                parse_interval_month_day_nano(cast_column.as_string::<i32>().value(row))
+                    .map_err(|e| invalid(row, e.to_string()))?,
+            ),
+            (ArgType::Interval, _) => ScalarValue::Interval(
+                cast_column
+                    .as_primitive::<IntervalMonthDayNanoType>()
+                    .value(row),
+            ),
+            (ArgType::Timestamp, DataType::Utf8) => ScalarValue::Timestamp(
+                string_to_timestamp_nanos(cast_column.as_string::<i32>().value(row))
+                    .map_err(|e| invalid(row, e.to_string()))?
+                    .div_euclid(1_000),
+            ),
+            (ArgType::Timestamp, DataType::Int64) => {
+                ScalarValue::Timestamp(cast_column.as_primitive::<Int64Type>().value(row))
+            }
+            (ArgType::Timestamp, _) => ScalarValue::Timestamp(
+                cast_column
+                    .as_primitive::<TimestampMicrosecondType>()
+                    .value(row),
+            ),
+        };
+        values.push(value);
+    }
+    Ok(values)
 }
