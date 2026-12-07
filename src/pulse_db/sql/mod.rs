@@ -20,7 +20,7 @@ pub use batch::{
 pub use deploy::{DeployError, DeploymentDropHook, NoDependents};
 pub use executor::{SqlEngine, SqlError, SqlOutput};
 pub use expr::{evaluate, EvalContext, ExprError};
-pub use insert::{values_batch, InsertError, DEFAULT_INSERT_TIMEOUT};
+pub use insert::{values_batch, InsertError, InsertMapping, DEFAULT_INSERT_TIMEOUT};
 pub use live_tail::{DeploymentSource, DeploymentSources, LiveTailError};
 pub use planner::{
     plan_select, BatchSource, PlanError, Scan, SelectPipeline, SourceRef, SourceRegistry,

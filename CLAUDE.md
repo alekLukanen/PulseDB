@@ -25,7 +25,7 @@ The agreed v1 design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); follow 
 - `src/pulse_db/input/` - `InputRouter`, one per deployment: a bounded input queue per running task
   (`task_input_buffer_batches`, created on placement, removed when the task stops), round-robin
   `send` that waits for queue space, validates against the function's `input_schema` and reports
-  `NoRunningTasks`; `close` on drop deployment
+  `NoRunningTasks`; `wait_for_tasks` waits for a running task (streaming inserts); `close` on drop deployment
 - `src/pulse_db/exchange/` - per-deployment `Exchange` trait, `InMemoryExchange` (bounded
   blocking/lossy subscribers) and the `ExchangeRegistry` keyed by deployment name
 - `src/pulse_db/storage/` - `TableStorage`: Parquet tables via opendal's `fs` service rooted at
@@ -36,12 +36,13 @@ The agreed v1 design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); follow 
   columns cannot use those names); `drop_table` removes the table from the catalog and deletes its directory
 - `src/pulse_db/sql/` - statement dispatch for `ExecuteSql`: `parser.rs` (statement splitting and
   the hand-written parser: `show deployments|tasks|tables|queries`, `deploy f(args) as name`,
-  `drop deploy name`, `drop table t`, `drop query <id>`, `insert into deploy.<name> [(cols)] values ...` (other insert sources,
-  such as `select`, are rejected naming the source) and `create table t as (select ...)`, with
+  `drop deploy name`, `drop table t`, `drop query <id>`, `insert into deploy.<name> [(cols)] values ...`,
+  `insert into deploy.<name> [(cols)] select ...` (a streaming insert) and `create table t as (select ...)`, with
   args, values and queries parsed by sqlparser; `select` is parsed by sqlparser), `insert.rs`
   (builds the one batch of an `insert ... values` against the function's `input_schema`: columns
   by name, omitted nullable columns null, literals converted to the column types; the executor
-  sends it through the deployment's `InputRouter` with `insert_timeout_ms`), `deploy.rs` (literal arg checking and
+  sends it through the deployment's `InputRouter` with `insert_timeout_ms`; `InsertMapping` checks a
+  streaming insert's output schema against the input schema when it is created and maps each batch onto it), `deploy.rs` (literal arg checking and
   conversion against the function signature, and the `DeploymentDropHook` that `drop deploy`
   calls to stop dependent streaming queries; `SqlEngine` uses its `StreamingQueries`) and `executor.rs`
   (`SqlEngine`: runs statements in order, stops at the first error); `expr.rs` evaluates sqlparser
@@ -60,7 +61,10 @@ The agreed v1 design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); follow 
   (`parser::parse_sql` accepts `10_000`-style numbers) and the `BatchSources` resolver
   (`WindowSource` yields one batch per window); `streaming.rs` has `StreamingQueries`, which
   runs persisted streaming queries as tokio tasks (`create table ... as`: blocking
-  subscription, one commit per window; runtime state for `show queries`) and is the
+  subscription, one commit per window; streaming `insert ... select` from `deploy.<x>` or
+  `batch(deploy.<x>, ...)`: blocking subscription, each batch sent through the target's
+  `InputRouter`, waiting for queue space and `paused` while the target has no running task;
+  runtime state for `show queries`) and is the
   `DeploymentDropHook` that stops and removes a dropped deployment's queries; `drop table`
   (`stop_queries_of` the table, then `TableStorage::drop_table`) and `drop query`
   (`drop_query`) stop queries generically by the endpoints recorded in the catalog, waiting

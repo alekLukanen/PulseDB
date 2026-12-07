@@ -22,7 +22,9 @@ use crate::pulse_db::scheduler::task_scheduler::{SchedulerError, TaskScheduler};
 use crate::pulse_db::sql::batch::{BatchArgs, BatchSources};
 use crate::pulse_db::sql::deploy::{convert_args, DeployError, DeploymentDropHook};
 use crate::pulse_db::sql::expr::EvalContext;
-use crate::pulse_db::sql::insert::{values_batch, InsertError, DEFAULT_INSERT_TIMEOUT};
+use crate::pulse_db::sql::insert::{
+    values_batch, InsertError, InsertMapping, DEFAULT_INSERT_TIMEOUT,
+};
 use crate::pulse_db::sql::live_tail::DeploymentSources;
 use crate::pulse_db::sql::parser::{parse_statement, split_statements, ParseError, Statement};
 use crate::pulse_db::sql::planner::{
@@ -62,6 +64,10 @@ pub enum SqlError {
     Storage(#[from] StorageError),
     #[error("create table ... as requires a batch(...) source in v1, got {0}")]
     CreateTableAsSource(String),
+    #[error(
+        "insert ... select requires a deploy.<name> or batch(deploy.<name>, ...) source in v1, got {0}"
+    )]
+    StreamingInsertSource(String),
     #[error("statement cancelled")]
     Cancelled,
     #[error("result receiver closed")]
@@ -76,7 +82,8 @@ pub struct SqlEngine {
     storage: Arc<TableStorage>,
     drop_hook: Arc<dyn DeploymentDropHook>,
     sources: SourceRegistry,
-    /// Sources of streaming queries: `batch(deploy.<name>, ...)` over blocking subscriptions.
+    /// Sources of streaming queries: `deploy.<name>` and `batch(deploy.<name>, ...)` over
+    /// blocking subscriptions.
     streaming_sources: SourceRegistry,
     queries: StreamingQueries,
     clock: Arc<dyn Clock>,
@@ -98,6 +105,7 @@ impl SqlEngine {
             .with_table_function(READ_FILES, Arc::new(ReadFiles::new()));
         let blocking = DeploymentSources::with_mode(scheduler.clone(), SubscriberMode::Blocking);
         let streaming_sources = SourceRegistry::new()
+            .with_deployments(Arc::new(blocking.clone()))
             .with_table_function("batch", Arc::new(BatchSources::new(Arc::new(blocking))));
         let queries = StreamingQueries::new(storage.clone(), CancellationToken::new());
         Self {
@@ -224,6 +232,20 @@ impl SqlEngine {
                 return send(out, ct, SqlOutput::Status(status)).await;
             }
             Statement::Select(query) => return self.select(&query, out, ct).await,
+            Statement::InsertSelect {
+                deployment,
+                columns,
+                query,
+                sql,
+            } => {
+                let id = self
+                    .streaming_insert(&deployment, columns.as_deref(), &query, &sql, ct)
+                    .await?;
+                let status = format!(
+                    "streaming insert into deploy.{deployment} registered (streaming query {id})"
+                );
+                return send(out, ct, SqlOutput::Status(status)).await;
+            }
             Statement::Insert {
                 deployment,
                 columns,
@@ -357,6 +379,88 @@ impl SqlEngine {
         }
         self.queries
             .start_create_table_as(&query, name.to_string(), pipeline);
+        Ok(query.id)
+    }
+
+    /// `insert into deploy.<deployment> [(columns)] select ... from <source> [where ...]`,
+    /// where the source is `deploy.x` (each batch passed through) or `batch(deploy.x, n,
+    /// 'interval')` (one insert per window): subscribes to the source's exchange as a
+    /// blocking subscriber, checks the query's output schema against the target's input
+    /// schema, records the query in the catalog and starts it in the background. Returns the
+    /// query's id once it is registered.
+    async fn streaming_insert(
+        &self,
+        deployment: &str,
+        columns: Option<&[String]>,
+        query: &sqlparser::ast::Query,
+        sql: &str,
+        ct: &CancellationToken,
+    ) -> Result<String, SqlError> {
+        let router = self.scheduler.deployment_input(deployment)?;
+        let input_schema = router
+            .input_schema()
+            .cloned()
+            .ok_or_else(|| SchedulerError::NoInputSchema(deployment.to_string()))?;
+        let source = match select_source(query)? {
+            SourceRef::Deployment { name } => name,
+            SourceRef::TableFunction { name, args } if name == "batch" => {
+                let source = BatchArgs::from_exprs(&args)
+                    .map_err(|e| PlanError::Source(Box::new(e)))?
+                    .source;
+                source
+                    .strip_prefix("deploy.")
+                    .filter(|name| !name.contains('.'))
+                    .ok_or_else(|| {
+                        PlanError::Unsupported(format!(
+                            "batch() source {source} (only deploy.<name> streams are supported)"
+                        ))
+                    })?
+                    .to_string()
+            }
+            other => return Err(SqlError::StreamingInsertSource(other.to_string())),
+        };
+
+        let query_start_ts = self.clock.now_micros();
+        let planned = tokio::select! {
+            _ = ct.cancelled() => return Err(SqlError::Cancelled),
+            planned = plan_select(query, &self.streaming_sources, EvalContext::new(query_start_ts)) => planned?,
+        };
+        // `now()` is evaluated once per batch (or window); `query_start_ts()` stays the time
+        // the query was created.
+        let clock = self.clock.clone();
+        let start_ctx = EvalContext::new(query_start_ts);
+        let pipeline =
+            planned.with_context_fn(Box::new(move || start_ctx.with_now(clock.now_micros())));
+        let mapping = InsertMapping::new(deployment, &input_schema, columns, pipeline.schema())?;
+
+        let query = StreamingQuery {
+            id: self.new_query_id()?,
+            sql: sql.to_string(),
+            kind: QueryKind::StreamingInsert,
+            query_start_ts,
+            sources: vec![QueryEndpoint::Deployment(source)],
+            target: QueryEndpoint::Deployment(deployment.to_string()),
+            cursors: BTreeMap::new(),
+        };
+        self.catalog.create_query(query.clone())?;
+        self.queries
+            .start_streaming_insert(&query, router.clone(), mapping, pipeline);
+        // A deployment dropped while the query was being registered ran its drop hook before
+        // the query was in the catalog.
+        let dropped = if router.is_closed() {
+            Some(deployment)
+        } else {
+            match &query.sources[0] {
+                QueryEndpoint::Deployment(name) if self.scheduler.deployment(name).is_none() => {
+                    Some(name.as_str())
+                }
+                _ => None,
+            }
+        };
+        if let Some(name) = dropped {
+            self.queries.stop_and_remove(&query.id);
+            return Err(SchedulerError::DeploymentNotFound(name.to_string()).into());
+        }
         Ok(query.id)
     }
 

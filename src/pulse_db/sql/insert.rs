@@ -1,5 +1,6 @@
-//! Building the batch of a one-shot `insert into deploy.<name> [(cols)] values ...` (see
-//! `docs/ARCHITECTURE.md` §10.6).
+//! Building the batch of a one-shot `insert into deploy.<name> [(cols)] values ...`, and
+//! mapping the output of a streaming `insert into deploy.<name> [(cols)] select ...` onto the
+//! deployment's input schema (see `docs/ARCHITECTURE.md` §10.6).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -62,6 +63,15 @@ pub enum InsertError {
         actual: String,
         reason: String,
     },
+    #[error("the query has {actual} output column(s), but {expected} column(s) are listed")]
+    ColumnCount { expected: usize, actual: usize },
+    #[error("column {column} of deployment {deployment} has type {expected}, but the query outputs {actual}")]
+    ColumnType {
+        deployment: String,
+        column: String,
+        expected: DataType,
+        actual: DataType,
+    },
     #[error("column {column} has type {data_type}, which insert ... values does not support")]
     UnsupportedType { column: String, data_type: DataType },
     #[error(
@@ -75,6 +85,100 @@ pub enum InsertError {
     Input(#[from] InputError),
     #[error("arrow error: {0}")]
     Arrow(#[from] ArrowError),
+}
+
+/// How the output batches of a streaming insert's query become batches with the deployment's
+/// input schema. Built (and checked) when the statement is created.
+#[derive(Debug, Clone)]
+pub struct InsertMapping {
+    schema: SchemaRef,
+    /// For each input schema column, the query output column that fills it (`None`: null).
+    sources: Vec<Option<usize>>,
+}
+
+impl InsertMapping {
+    /// Checks the query's `output` schema against `schema`, deployment `deployment`'s input
+    /// schema. With a column list, output columns fill the listed columns by position (their
+    /// count must match); without one, output columns are matched by name. Every output
+    /// column must fill a distinct input column of the same type, and input columns left
+    /// unfilled must be nullable. A null in a non-nullable column is only detected per batch,
+    /// by [`InsertMapping::map`].
+    pub fn new(
+        deployment: &str,
+        schema: &SchemaRef,
+        columns: Option<&[String]>,
+        output: &SchemaRef,
+    ) -> Result<Self, InsertError> {
+        let names: Vec<&String> = match columns {
+            Some(columns) => {
+                if columns.len() != output.fields().len() {
+                    return Err(InsertError::ColumnCount {
+                        expected: columns.len(),
+                        actual: output.fields().len(),
+                    });
+                }
+                columns.iter().collect()
+            }
+            None => output.fields().iter().map(|f| f.name()).collect(),
+        };
+        let mut sources = vec![None; schema.fields().len()];
+        for (position, column) in names.into_iter().enumerate() {
+            let index = schema
+                .index_of(column)
+                .map_err(|_| InsertError::UnknownColumn {
+                    deployment: deployment.to_string(),
+                    column: column.clone(),
+                })?;
+            if sources[index].is_some() {
+                return Err(InsertError::DuplicateColumn(column.clone()));
+            }
+            let expected = schema.field(index).data_type();
+            let actual = output.field(position).data_type();
+            if expected != actual {
+                return Err(InsertError::ColumnType {
+                    deployment: deployment.to_string(),
+                    column: column.clone(),
+                    expected: expected.clone(),
+                    actual: actual.clone(),
+                });
+            }
+            sources[index] = Some(position);
+        }
+        if let Some((field, _)) = schema
+            .fields()
+            .iter()
+            .zip(&sources)
+            .find(|(field, source)| source.is_none() && !field.is_nullable())
+        {
+            return Err(InsertError::MissingColumn(field.name().clone()));
+        }
+        Ok(Self {
+            schema: schema.clone(),
+            sources,
+        })
+    }
+
+    /// The deployment's input schema.
+    pub fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+
+    /// `batch` (with the query's output schema) as a batch with the input schema. Errors if
+    /// a non-nullable column would get a null.
+    pub fn map(&self, batch: &RecordBatch) -> Result<RecordBatch, InsertError> {
+        let rows = batch.num_rows();
+        let arrays = self
+            .schema
+            .fields()
+            .iter()
+            .zip(&self.sources)
+            .map(|(field, source)| match source {
+                Some(i) => batch.column(*i).clone(),
+                None => new_null_array(field.data_type(), rows),
+            })
+            .collect();
+        Ok(RecordBatch::try_new(self.schema.clone(), arrays)?)
+    }
 }
 
 /// Builds one batch with `schema` (the deployment's input schema) from the `values` rows.
