@@ -6,12 +6,15 @@
 //!   [`record_schema`]).
 //! - `fail()` returns an error right away.
 //! - `idle(period)` takes an `Interval` and runs until cancelled without emitting.
+//! - `tagged(tag, rows_per_second, period)` emits one-row batches `(tag, n)` with
+//!   `n = 0, 1, 2, ...` at the given rate until cancelled; `period` (an `Interval`) is unused.
 //! - `never_reads()` accepts inserts ([`record_schema`]) but never reads them, and runs until
 //!   cancelled.
 
 use std::sync::Arc;
 use std::time::Duration;
 
+use arrow::array::{Int64Array, RecordBatch, StringArray};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
@@ -32,6 +35,7 @@ pub fn all() -> Vec<Arc<dyn TaskFunction>> {
         Arc::new(Fail),
         Arc::new(Idle),
         Arc::new(NeverReads),
+        Arc::new(Tagged),
     ]
 }
 
@@ -220,6 +224,74 @@ impl TaskFunction for NeverReads {
         ct: CancellationToken,
     ) -> Result<(), TaskError> {
         ct.cancelled().await;
+        Ok(())
+    }
+}
+
+/// Output schema of `tagged`: non-null columns `tag` (Utf8) and `n` (Int64).
+pub fn tagged_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("tag", DataType::Utf8, false),
+        Field::new(COUNTER_COLUMN, DataType::Int64, false),
+    ]))
+}
+
+/// `tagged(tag, rows_per_second, period)`: emits `[(tag, 0)]`, `[(tag, 1)]`, ... at
+/// `rows_per_second` until cancelled. `period` must be an interval and is otherwise unused.
+pub struct Tagged;
+
+#[tonic::async_trait]
+impl TaskFunction for Tagged {
+    fn name(&self) -> &str {
+        "tagged"
+    }
+    fn arg_types(&self) -> Vec<ArgType> {
+        vec![ArgType::Utf8, ArgType::Int64, ArgType::Interval]
+    }
+    fn output_schema(&self) -> Option<SchemaRef> {
+        Some(tagged_schema())
+    }
+    fn input_schema(&self) -> Option<SchemaRef> {
+        None
+    }
+    async fn run(
+        &self,
+        ctx: TaskContext,
+        args: Vec<ScalarValue>,
+        ct: CancellationToken,
+    ) -> Result<(), TaskError> {
+        let (tag, rate) = match args.as_slice() {
+            [ScalarValue::Utf8(tag), ScalarValue::Int64(rate), ScalarValue::Interval(_)]
+                if *rate > 0 =>
+            {
+                (tag.clone(), *rate as u64)
+            }
+            _ => {
+                return Err(TaskError::InvalidArgs(
+                    "tagged expects a tag, a positive rows_per_second and an interval".into(),
+                ))
+            }
+        };
+        let mut ticks = tokio::time::interval(Duration::from_nanos(1_000_000_000 / rate));
+        ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        for n in 0i64.. {
+            tokio::select! {
+                _ = ct.cancelled() => return Ok(()),
+                _ = ticks.tick() => {}
+            }
+            let batch = RecordBatch::try_new(
+                tagged_schema(),
+                vec![
+                    Arc::new(StringArray::from(vec![tag.as_str()])),
+                    Arc::new(Int64Array::from(vec![n])),
+                ],
+            )
+            .expect("tagged batch");
+            tokio::select! {
+                _ = ct.cancelled() => return Ok(()),
+                emitted = ctx.emit(batch) => emitted?,
+            }
+        }
         Ok(())
     }
 }

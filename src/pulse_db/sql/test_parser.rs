@@ -401,3 +401,62 @@ fn malformed_create_table_as_is_rejected() {
         );
     }
 }
+
+#[test]
+fn parses_select_deploy_into_an_args_query() {
+    let statement = parse_statement(
+        "SELECT Deploy(Read_From_Api(config.url, 1000, '5 minutes'), 'read_from_api') \
+         FROM read_files('config/api.json') AS config WHERE config.enabled = true LIMIT 100",
+    )
+    .unwrap();
+    let Statement::SelectDeploy {
+        function,
+        name,
+        query,
+    } = statement
+    else {
+        panic!("expected select deploy, got {statement:?}");
+    };
+    assert_eq!(function, "read_from_api");
+    assert_eq!(name, "read_from_api");
+    assert_eq!(
+        query.to_string(),
+        "SELECT config.url AS arg1, 1000 AS arg2, '5 minutes' AS arg3 \
+         FROM read_files('config/api.json') AS config WHERE config.enabled = true LIMIT 100"
+    );
+
+    let Statement::SelectDeploy { query, .. } =
+        parse_statement("select deploy(idle(), 'x') from t").unwrap()
+    else {
+        panic!("expected select deploy");
+    };
+    assert_eq!(query.to_string(), "SELECT FROM t");
+}
+
+#[test]
+fn malformed_select_deploy_is_rejected() {
+    for sql in [
+        "select n, deploy(f(n), 'x') from t",
+        "select deploy(f(n), 'x'), n from t",
+        "select deploy(f(n)) from t",
+        "select deploy(f(n), x) from t",
+        "select deploy(f(n), 'x', 'y') from t",
+        "select deploy(1, 'x') from t",
+        "select deploy(f(n), '') from t",
+    ] {
+        assert!(
+            matches!(parse_statement(sql), Err(ParseError::Syntax(_))),
+            "{sql}: {:?}",
+            parse_statement(sql)
+        );
+    }
+    assert_eq!(
+        parse_statement("select deploy(f(n), '__x') from t"),
+        Err(ParseError::ReservedName("__x".into()))
+    );
+    // `deploy` as a column name is an ordinary select.
+    assert!(matches!(
+        parse_statement("select deploy from t"),
+        Ok(Statement::Select(_))
+    ));
+}

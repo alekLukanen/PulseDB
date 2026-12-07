@@ -20,7 +20,9 @@ use crate::pulse_db::catalog::{
 use crate::pulse_db::exchange::SubscriberMode;
 use crate::pulse_db::scheduler::task_scheduler::{SchedulerError, TaskScheduler};
 use crate::pulse_db::sql::batch::{BatchArgs, BatchSources};
-use crate::pulse_db::sql::deploy::{convert_args, DeployError, DeploymentDropHook};
+use crate::pulse_db::sql::deploy::{
+    convert_args, convert_columns, DeployError, DeploymentDropHook,
+};
 use crate::pulse_db::sql::expr::EvalContext;
 use crate::pulse_db::sql::insert::{
     values_batch, InsertError, InsertMapping, DEFAULT_INSERT_TIMEOUT,
@@ -34,6 +36,7 @@ use crate::pulse_db::sql::read_files::{ReadFiles, READ_FILES};
 use crate::pulse_db::sql::streaming::{QueryState, StreamingQueries};
 use crate::pulse_db::sql::table_source::TableSources;
 use crate::pulse_db::storage::{StorageError, TableStorage};
+use crate::pulse_worker::function::FunctionSignature;
 
 /// One item of a statement's result.
 #[derive(Debug, Clone, PartialEq)]
@@ -245,6 +248,14 @@ impl SqlEngine {
                     "streaming insert into deploy.{deployment} registered (streaming query {id})"
                 );
                 return send(out, ct, SqlOutput::Status(status)).await;
+            }
+            Statement::SelectDeploy {
+                function,
+                name,
+                query,
+            } => {
+                let tasks = self.select_deploy(&function, &name, &query, ct).await?;
+                select_deploy_result(&name, tasks)?
             }
             Statement::Insert {
                 deployment,
@@ -482,17 +493,76 @@ impl SqlEngine {
         args: &[sqlparser::ast::Expr],
         name: &str,
     ) -> Result<(), SqlError> {
-        let signature = self
+        let signature = self.signature(function)?;
+        let values = convert_args(function, &signature.arg_types, args)?;
+        self.scheduler
+            .create_deployment(name, function, vec![values])?;
+        Ok(())
+    }
+
+    /// `select deploy(function(exprs), 'name') from <source> [where] [limit n]`: runs the query
+    /// (whose projection is the function's args), converts every row's values to the
+    /// function's arg types and creates one deployment with one task per row. Returns the
+    /// number of tasks. Nothing is created if the name exists, the function is unknown, the
+    /// query selects no rows or any row's args do not match the signature.
+    async fn select_deploy(
+        &self,
+        function: &str,
+        name: &str,
+        query: &sqlparser::ast::Query,
+        ct: &CancellationToken,
+    ) -> Result<usize, SqlError> {
+        let signature = self.signature(function)?;
+        if self.scheduler.deployment(name).is_some() || self.catalog.deployment(name)?.is_some() {
+            return Err(SchedulerError::DeploymentExists(name.to_string()).into());
+        }
+        let ctx = EvalContext::new(self.clock.now_micros());
+        let mut pipeline = tokio::select! {
+            _ = ct.cancelled() => return Err(SqlError::Cancelled),
+            planned = plan_select(query, &self.sources, ctx) => planned?,
+        };
+        if pipeline.schema().fields().len() != signature.arg_types.len() {
+            return Err(DeployError::ArgCount {
+                function: function.to_string(),
+                expected: signature.arg_types.len(),
+                actual: pipeline.schema().fields().len(),
+            }
+            .into());
+        }
+        let mut task_args = Vec::new();
+        loop {
+            let batch = tokio::select! {
+                _ = ct.cancelled() => return Err(SqlError::Cancelled),
+                batch = pipeline.next_batch() => batch?,
+            };
+            let Some(batch) = batch else {
+                break;
+            };
+            task_args.extend(convert_columns(
+                function,
+                &signature.arg_types,
+                batch.columns(),
+                task_args.len() + 1,
+            )?);
+        }
+        if task_args.is_empty() {
+            return Err(DeployError::NoRows(name.to_string()).into());
+        }
+        let count = task_args.len();
+        self.scheduler
+            .create_deployment(name, function, task_args)?;
+        Ok(count)
+    }
+
+    /// The signature of `function` as registered by a connected worker.
+    fn signature(&self, function: &str) -> Result<FunctionSignature, SqlError> {
+        Ok(self
             .scheduler
             .registry()
             .workers()
             .into_iter()
             .find_map(|w| w.functions.into_iter().find(|f| f.name == function))
-            .ok_or_else(|| DeployError::UnknownFunction(function.to_string()))?;
-        let values = convert_args(function, &signature.arg_types, args)?;
-        self.scheduler
-            .create_deployment(name, function, vec![values])?;
-        Ok(())
+            .ok_or_else(|| DeployError::UnknownFunction(function.to_string()))?)
     }
 
     /// `insert into deploy.<deployment> [(columns)] values ...`: builds one batch with the
@@ -629,6 +699,25 @@ pub fn task_state_name(state: TaskState) -> &'static str {
         TaskState::Failed => "failed",
         TaskState::Stopped => "stopped",
     }
+}
+
+/// Columns of the result of `select deploy(...)`.
+pub fn select_deploy_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("name", DataType::Utf8, false),
+        Field::new("task_count", DataType::UInt64, false),
+    ]))
+}
+
+/// The one-row result of `select deploy(...)`: the deployment's name and task count.
+fn select_deploy_result(name: &str, tasks: usize) -> Result<RecordBatch, ArrowError> {
+    RecordBatch::try_new(
+        select_deploy_schema(),
+        vec![
+            Arc::new(StringArray::from(vec![name])),
+            Arc::new(UInt64Array::from(vec![tasks as u64])),
+        ],
+    )
 }
 
 /// Columns of `show deployments`.
