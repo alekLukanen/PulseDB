@@ -16,7 +16,9 @@ The agreed v1 design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); follow 
 - `src/lib.rs` - library root
 - `src/bin/main.rs` - db worker binary (`main`)
 - `src/pulse_db/` - db worker, the gRPC server (`rpc/v1`, with proto conversions in `convert.rs`) and the
-  catalog (`catalog`, persisted to `<data_dir>/catalog.json`)
+  catalog (`catalog`, persisted to `<data_dir>/catalog.json`; `graph.rs` has the `DependencyGraph` of
+  deployments and tables built from streaming queries' source -> target edges, which `create_query`
+  uses to reject a query that would close a loop)
 - `src/pulse_db/scheduler/` - worker registry (`registry.rs`: connected workers, their functions,
   persisted-signature checks, `StartTask`/`StopTask`, task status) and the task scheduler
   (`task_scheduler.rs`: create/drop/list deployments, placement, restarts with backoff,

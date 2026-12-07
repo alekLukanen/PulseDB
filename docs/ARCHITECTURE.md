@@ -397,9 +397,12 @@ after `task_stop_grace` (worker config).
   - it never times out.
 - **Loops:** before a streaming query is registered, the node builds the graph of deployments and
   tables from the catalog's streaming queries, with edges from sources to target. A query that
-  would close a loop is rejected, including `x -> x`. Loops created inside user code (a task
-  that writes to its own source through another client) cannot be detected and are the user's
-  responsibility.
+  would close a loop is rejected, including `x -> x`, with an error naming the loop (e.g.
+  `streaming query would create a loop: deploy.y -> deploy.x -> deploy.y`). Every streaming
+  query kind (`create table ... as`, streaming insert, later table followers) only contributes
+  its source -> target edges; the check runs under the catalog lock when the query is recorded.
+  Loops created inside user code (a task that writes to its own source through another client)
+  are **not detected** and are the user's responsibility.
 
 ### 10.7 Streaming tables as sources (table followers)
 When a streaming table is a source of a streaming statement:
@@ -511,7 +514,7 @@ pulse_worker (JSON):
 ```
 src/pkg/                        tokio_helpers, arrow_ipc, test_utils
 src/pulse_db/db/worker/         node config + boot (wires everything together, restore)
-src/pulse_db/catalog/           model + JSON manifest
+src/pulse_db/catalog/           model + JSON manifest + streaming-query dependency graph
 src/pulse_db/scheduler/         worker registry, placement, heartbeats, restarts
 src/pulse_db/exchange/          Exchange trait + InMemoryExchange
 src/pulse_db/sql/               custom parser, planner, expressions, batch(), sources, inserts

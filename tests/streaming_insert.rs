@@ -335,3 +335,33 @@ async fn schema_mismatches_and_bad_sources_are_rejected_when_created() {
     assert_eq!(queries(&harness).await.len(), registered);
     harness.shutdown().await;
 }
+
+#[tokio::test]
+async fn streaming_inserts_that_close_a_loop_are_rejected() {
+    let harness = Harness::start(1).await;
+    harness.sql("deploy echo() as x; deploy echo() as y").await;
+
+    // x into x.
+    let message = sql_error(&harness, "insert into deploy.x select * from deploy.x").await;
+    assert!(
+        message.contains("would create a loop: deploy.x -> deploy.x"),
+        "{message}"
+    );
+    assert!(queries(&harness).await.is_empty());
+
+    // x into y, then y into x.
+    status(&harness, "insert into deploy.y select * from deploy.x").await;
+    let message = sql_error(
+        &harness,
+        "insert into deploy.x select * from batch(deploy.y, 10, '1 second')",
+    )
+    .await;
+    assert!(
+        message.contains("would create a loop: deploy.y -> deploy.x -> deploy.y"),
+        "{message}"
+    );
+    let registered = queries(&harness).await;
+    assert_eq!(registered.len(), 1);
+    assert_eq!(registered[0].3, "deploy.y");
+    harness.shutdown().await;
+}

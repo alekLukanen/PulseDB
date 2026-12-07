@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use thiserror::Error;
 
 use super::clock::{Clock, SystemClock};
+use super::graph::{DependencyGraph, QueryLoop};
 use super::model::*;
 
 /// Manifest file name inside `data_dir`.
@@ -35,6 +36,8 @@ pub enum CatalogError {
     QueryExists(String),
     #[error("streaming query '{0}' not found")]
     QueryNotFound(String),
+    #[error("streaming query would create a loop: {0}")]
+    QueryLoop(QueryLoop),
     #[error("catalog lock poisoned")]
     LockPoisoned,
 }
@@ -278,10 +281,17 @@ impl Catalog {
 
     // ----- streaming queries -----
 
+    /// Registers a streaming query. Errors with [`CatalogError::QueryLoop`] if its edges would
+    /// close a loop in the [`DependencyGraph`] of the catalog's streaming queries; the check and
+    /// the insert happen under one lock, so concurrent statements cannot close a loop together.
     pub fn create_query(&self, query: StreamingQuery) -> Result<(), CatalogError> {
         self.mutate(|state| {
             if state.queries.contains_key(&query.id) {
                 return Err(CatalogError::QueryExists(query.id));
+            }
+            let graph = DependencyGraph::from_queries(state.queries.values());
+            if let Some(found) = graph.loop_with(&query.sources, &query.target) {
+                return Err(CatalogError::QueryLoop(found));
             }
             state.queries.insert(query.id.clone(), query);
             Ok(())
