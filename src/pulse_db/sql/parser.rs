@@ -22,8 +22,6 @@ pub enum ParseError {
     ReservedName(String),
     #[error("insert target must be deploy.<name>, got {0}")]
     InsertTarget(String),
-    #[error("insert from {0} is not supported yet: only insert ... values is")]
-    InsertSource(String),
 }
 
 impl From<ParserError> for ParseError {
@@ -68,6 +66,15 @@ pub enum Statement {
         /// The column list; `None` when omitted (values are then positional).
         columns: Option<Vec<String>>,
         rows: Vec<Vec<Expr>>,
+    },
+    /// `insert into deploy.<deployment> [(columns)] [(]select ...[)]`: a streaming
+    /// `StreamingInsert` query. `sql` is the statement text, recorded in the catalog.
+    InsertSelect {
+        deployment: String,
+        /// The column list; `None` when omitted (output columns are then matched by name).
+        columns: Option<Vec<String>>,
+        query: Box<Query>,
+        sql: String,
     },
     /// `create table <name> as [(]select ...[)]`: a streaming `CreateTableAs` query. `sql` is
     /// the statement text, recorded in the catalog.
@@ -255,11 +262,12 @@ fn parse_select(sql: &str) -> Result<Statement, ParseError> {
     }
 }
 
-/// `insert into deploy.<name> [(col, ...)] values (expr, ...), ...`. Other sources
-/// (`select ...`) are rejected with [`ParseError::InsertSource`] naming the source.
+/// `insert into deploy.<name> [(col, ...)] values (expr, ...), ...`, or
+/// `insert into deploy.<name> [(col, ...)] [(]select ...[)]` (a streaming insert). Numbers in
+/// the query may contain `_` (`batch(deploy.c, 10_000, '5 seconds')`).
 fn parse_insert(sql: &str) -> Result<Statement, ParseError> {
     let dialect = GenericDialect {};
-    let mut parser = Parser::new(&dialect).try_with_sql(sql)?;
+    let mut parser = parser_for(&dialect, sql)?;
     expect_word(&mut parser, "insert")?;
     expect_word(&mut parser, "into")?;
     let target = parser.parse_object_name(false)?;
@@ -293,8 +301,14 @@ fn parse_insert(sql: &str) -> Result<Statement, ParseError> {
         None
     };
     if !parser.parse_keyword(Keyword::VALUES) {
-        let query = parser.parse_query()?;
-        return Err(ParseError::InsertSource(insert_source(&query)));
+        let query = select_query(parser.parse_query()?, "insert ... select")?;
+        expect_end(&mut parser)?;
+        return Ok(Statement::InsertSelect {
+            deployment,
+            columns,
+            query,
+            sql: sql.to_string(),
+        });
     }
     let rows = parser.parse_comma_separated(|p| {
         p.expect_token(&Token::LParen)?;
@@ -310,26 +324,23 @@ fn parse_insert(sql: &str) -> Result<Statement, ParseError> {
     })
 }
 
-/// How an unsupported insert source is named in errors: `select ... from <source>`.
-fn insert_source(query: &Query) -> String {
-    use sqlparser::ast::SetExpr;
-    let mut body = query.body.as_ref();
-    while let SetExpr::Query(inner) = body {
-        body = inner.body.as_ref();
+/// `query` with redundant parentheses removed: `(select ...)` parses as a query whose body is
+/// the parenthesised query, which is unwrapped when the outer query adds nothing (no
+/// `order by`, `limit`, ...). Errors unless the result is a plain `select`; `what` names the
+/// statement in the error.
+fn select_query(mut query: Box<Query>, what: &str) -> Result<Box<Query>, ParseError> {
+    while let SetExpr::Query(inner) = query.body.as_ref() {
+        if query.to_string() != format!("({inner})") {
+            break;
+        }
+        query = inner.clone();
     }
-    match body {
-        SetExpr::Select(select) => match select.from.as_slice() {
-            [] => "select without from".to_string(),
-            from => format!(
-                "select ... from {}",
-                from.iter()
-                    .map(|t| t.relation.to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-        },
-        other => other.to_string(),
+    if !matches!(query.body.as_ref(), SetExpr::Select(_)) {
+        return Err(ParseError::Unsupported(format!(
+            "{what} requires a select query, got: {query}"
+        )));
     }
+    Ok(query)
 }
 
 /// `create table <name> as (select ...)`; the parentheses around the query are optional.
@@ -341,21 +352,9 @@ fn parse_create_table_as(sql: &str) -> Result<Statement, ParseError> {
     expect_word(&mut parser, "table")?;
     let table = name(parser.parse_identifier()?)?;
     parser.expect_keyword_is(Keyword::AS)?;
-    let mut query = parser.parse_query()?;
+    let query = parser.parse_query()?;
     expect_end(&mut parser)?;
-    // `(select ...)` parses as a query whose body is the parenthesised query; unwrap it when
-    // the outer query adds nothing (no `order by`, `limit`, ...).
-    while let SetExpr::Query(inner) = query.body.as_ref() {
-        if query.to_string() != format!("({inner})") {
-            break;
-        }
-        query = inner.clone();
-    }
-    if !matches!(query.body.as_ref(), SetExpr::Select(_)) {
-        return Err(ParseError::Unsupported(format!(
-            "create table ... as requires a select query, got: {query}"
-        )));
-    }
+    let query = select_query(query, "create table ... as")?;
     Ok(Statement::CreateTableAs {
         name: table,
         query,

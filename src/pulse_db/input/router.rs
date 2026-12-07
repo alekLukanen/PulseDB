@@ -3,7 +3,7 @@ use std::sync::{Mutex, MutexGuard};
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use thiserror::Error;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 use uuid::Uuid;
 
 #[derive(Debug, Error)]
@@ -52,6 +52,8 @@ pub struct InputRouter {
     /// Queue size of each task, in batches (at least 1).
     capacity: usize,
     state: Mutex<State>,
+    /// Woken when a task's queue is added or the router is closed.
+    changed: Notify,
 }
 
 impl InputRouter {
@@ -65,6 +67,7 @@ impl InputRouter {
             input_schema,
             capacity: capacity.max(1),
             state: Mutex::new(State::default()),
+            changed: Notify::new(),
         }
     }
 
@@ -94,6 +97,8 @@ impl InputRouter {
             tx,
             rx: Some(rx),
         });
+        drop(state);
+        self.changed.notify_waiters();
     }
 
     /// Removes the input queue of a task that stopped running. Batches still queued are
@@ -184,12 +189,36 @@ impl InputRouter {
         }
     }
 
+    /// Waits until at least one task is running (returns right away if one is). Errors with
+    /// [`InputError::Closed`] once the router is closed. Used by streaming inserts, which pause
+    /// while the deployment has no running task instead of failing.
+    pub async fn wait_for_tasks(&self) -> Result<(), InputError> {
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            // Registered before checking, so a task added in between is not missed.
+            changed.as_mut().enable();
+            {
+                let state = self.lock();
+                if state.closed {
+                    return Err(InputError::Closed(self.deployment.clone()));
+                }
+                if !state.queues.is_empty() {
+                    return Ok(());
+                }
+            }
+            changed.await;
+        }
+    }
+
     /// Removes every queue and rejects later sends. Called when the deployment is dropped.
     pub fn close(&self) {
         let mut state = self.lock();
         state.closed = true;
         state.queues.clear();
         state.next = 0;
+        drop(state);
+        self.changed.notify_waiters();
     }
 
     pub fn is_closed(&self) -> bool {

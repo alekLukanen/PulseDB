@@ -222,3 +222,49 @@ async fn removing_a_queue_keeps_the_round_robin_position() {
     assert_eq!(id_of(&rxs[1].try_recv().unwrap()), 1);
     assert_eq!(id_of(&rxs[2].try_recv().unwrap()), 2);
 }
+
+#[tokio::test]
+async fn wait_for_tasks_returns_once_a_task_runs() {
+    let router = Arc::new(router(1));
+    let task = Uuid::new_v4();
+    router.add_task(task);
+    // Returns right away while a task runs.
+    tokio::time::timeout(TIMEOUT, router.wait_for_tasks())
+        .await
+        .unwrap()
+        .unwrap();
+
+    router.remove_task(task);
+    let waiter = tokio::spawn({
+        let router = router.clone();
+        async move { router.wait_for_tasks().await }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!waiter.is_finished(), "waits while no task runs");
+    router.add_task(Uuid::new_v4());
+    tokio::time::timeout(TIMEOUT, waiter)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn wait_for_tasks_errors_when_the_router_is_closed() {
+    let router = Arc::new(router(1));
+    let waiter = tokio::spawn({
+        let router = router.clone();
+        async move { router.wait_for_tasks().await }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    router.close();
+    let result = tokio::time::timeout(TIMEOUT, waiter)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(result, Err(InputError::Closed(_))), "{result:?}");
+    assert!(matches!(
+        router.wait_for_tasks().await,
+        Err(InputError::Closed(_))
+    ));
+}

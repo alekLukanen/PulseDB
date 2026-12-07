@@ -3,7 +3,12 @@
 //! [`StreamingQueries`] runs each registered query as a tokio task. A `CreateTableAs` query
 //! reads its planned [`SelectPipeline`] (a `batch(...)` source subscribed to the deployment's
 //! exchange as a blocking subscriber, so it backpressures the deployment's tasks) and writes
-//! every output batch (one window, filtered and projected) as one commit to its table.
+//! every output batch (one window, filtered and projected) as one commit to its table. A
+//! `StreamingInsert` query reads its pipeline (a `deploy.<name>` source, each batch passed
+//! through, or a `batch(...)` source, one window per batch), both subscribed as blocking
+//! subscribers, and sends every output batch through the target deployment's
+//! [`InputRouter`]: it waits while the target's input queues are full (backpressuring the
+//! source exchange) and pauses while the target has no running task, never timing out.
 //!
 //! A query is stopped and removed from the catalog when one of its endpoints (a source or
 //! its target) is dropped: a deployment ([`DeploymentDropHook`]) or a table
@@ -19,8 +24,10 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info};
 
 use super::deploy::DeploymentDropHook;
+use super::insert::InsertMapping;
 use super::planner::SelectPipeline;
 use crate::pulse_db::catalog::{CatalogError, QueryEndpoint, StreamingQuery};
+use crate::pulse_db::input::{InputError, InputRouter};
 use crate::pulse_db::storage::TableStorage;
 
 /// The runtime state of a streaming query, shown by `show queries`.
@@ -28,6 +35,8 @@ use crate::pulse_db::storage::TableStorage;
 pub enum QueryState {
     /// Its task is running.
     Running,
+    /// A streaming insert waiting for its target deployment to have a running task.
+    Paused,
     /// Its source ended (or its `limit` was reached).
     Finished,
     /// It stopped with an error.
@@ -40,6 +49,7 @@ impl QueryState {
     pub fn name(self) -> &'static str {
         match self {
             QueryState::Running => "running",
+            QueryState::Paused => "paused",
             QueryState::Finished => "finished",
             QueryState::Failed => "failed",
             QueryState::Stopped => "stopped",
@@ -128,9 +138,7 @@ impl StreamingQueries {
             };
             match state {
                 Some(state) => {
-                    if let Some(entry) = this.lock().get_mut(&id) {
-                        entry.state = state;
-                    }
+                    this.set_state(&id, state);
                     info!(query = %id, state = state.name(), "streaming query ended");
                 }
                 None => info!(query = %id, "streaming query stopped"),
@@ -144,6 +152,116 @@ impl StreamingQueries {
                 task: Some(task),
             },
         );
+    }
+
+    /// Runs the `StreamingInsert` query `query` (already recorded in the catalog) in the
+    /// background: each non-empty batch of `pipeline` is mapped onto the target's input schema
+    /// with `mapping` and sent through `router`, the target deployment's input router, until
+    /// the pipeline ends, fails, the target is dropped or the query is stopped. A send waits
+    /// for queue space; while the target has no running task the query is
+    /// [`QueryState::Paused`] and holds the batch until a task runs.
+    pub fn start_streaming_insert(
+        &self,
+        query: &StreamingQuery,
+        router: Arc<InputRouter>,
+        mapping: InsertMapping,
+        mut pipeline: SelectPipeline,
+    ) {
+        let id = query.id.clone();
+        let ct = self.inner.shutdown.child_token();
+        // Spawned while holding the lock so the entry exists before the task can update it.
+        let mut queries = self.lock();
+        let this = self.clone();
+        let task_id = id.clone();
+        let task_ct = ct.clone();
+        let task = tokio::spawn(async move {
+            let id = task_id;
+            let ct = task_ct;
+            let target = router.deployment().to_string();
+            info!(query = %id, target = %target, "streaming insert started");
+            let state = loop {
+                let batch = tokio::select! {
+                    _ = ct.cancelled() => break None,
+                    batch = pipeline.next_batch() => batch,
+                };
+                let batch = match batch {
+                    Ok(Some(batch)) => batch,
+                    Ok(None) => break Some(QueryState::Finished),
+                    Err(err) => {
+                        error!(query = %id, error = %err, "streaming insert failed");
+                        break Some(QueryState::Failed);
+                    }
+                };
+                if batch.num_rows() == 0 {
+                    continue;
+                }
+                let batch = match mapping.map(&batch) {
+                    Ok(batch) => batch,
+                    Err(err) => {
+                        error!(query = %id, error = %err, "streaming insert failed");
+                        break Some(QueryState::Failed);
+                    }
+                };
+                let sent = tokio::select! {
+                    _ = ct.cancelled() => break None,
+                    sent = this.send_waiting(&id, &router, batch) => sent,
+                };
+                if let Err(err) = sent {
+                    match err {
+                        InputError::Closed(_) => {
+                            info!(query = %id, target = %target, "streaming insert target dropped")
+                        }
+                        err => error!(query = %id, error = %err, "streaming insert failed"),
+                    }
+                    break Some(QueryState::Failed);
+                }
+            };
+            match state {
+                Some(state) => {
+                    this.set_state(&id, state);
+                    info!(query = %id, state = state.name(), "streaming insert ended");
+                }
+                None => info!(query = %id, "streaming insert stopped"),
+            }
+        });
+        queries.insert(
+            id,
+            Entry {
+                ct,
+                state: QueryState::Running,
+                task: Some(task),
+            },
+        );
+    }
+
+    /// Sends `batch` through `router`, waiting for queue space, and while the target has no
+    /// running task marks query `id` [`QueryState::Paused`] and waits for one.
+    async fn send_waiting(
+        &self,
+        id: &str,
+        router: &InputRouter,
+        batch: arrow::record_batch::RecordBatch,
+    ) -> Result<(), InputError> {
+        loop {
+            // Cloning a batch only clones its column `Arc`s.
+            match router.send(batch.clone()).await {
+                Err(InputError::NoRunningTasks(_)) => {
+                    info!(query = %id, target = router.deployment(), "streaming insert paused: no running task");
+                    self.set_state(id, QueryState::Paused);
+                    let waited = router.wait_for_tasks().await;
+                    self.set_state(id, QueryState::Running);
+                    waited?;
+                    info!(query = %id, target = router.deployment(), "streaming insert resumed");
+                }
+                sent => return sent,
+            }
+        }
+    }
+
+    fn set_state(&self, id: &str, state: QueryState) {
+        if let Some(entry) = self.lock().get_mut(id) {
+            entry.state = state;
+        }
     }
 
     /// `drop query <id>`: stops query `id` if it runs here, waits for its task to end (so no

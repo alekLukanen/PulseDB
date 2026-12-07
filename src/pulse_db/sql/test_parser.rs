@@ -281,25 +281,67 @@ fn create_table_as(sql: &str) -> (String, String) {
     }
 }
 
+fn insert_select(sql: &str) -> (String, Option<Vec<String>>, String) {
+    match parse_statement(sql).unwrap() {
+        Statement::InsertSelect {
+            deployment,
+            columns,
+            query,
+            sql: text,
+        } => {
+            assert_eq!(text, sql);
+            (deployment, columns, query.to_string())
+        }
+        other => panic!("expected insert ... select, got {other:?}"),
+    }
+}
+
 #[test]
-fn insert_select_names_the_unsupported_source() {
-    let err = parse_statement("insert into deploy.x (id) select id from deploy.y").unwrap_err();
+fn parses_streaming_inserts() {
     assert_eq!(
-        err,
-        ParseError::InsertSource("select ... from deploy.y".into())
+        insert_select(
+            "INSERT INTO Deploy.Echo (ID, \"Msg\") select n, 'x' from deploy.c where n > 1"
+        ),
+        (
+            "echo".to_string(),
+            Some(vec!["id".to_string(), "Msg".to_string()]),
+            "SELECT n, 'x' FROM deploy.c WHERE n > 1".to_string()
+        )
     );
     assert_eq!(
-        err.to_string(),
-        "insert from select ... from deploy.y is not supported yet: only insert ... values is"
+        insert_select(
+            "insert into deploy.e select n as id from batch(deploy.c, 10_000, '1 second')"
+        ),
+        (
+            "e".to_string(),
+            None,
+            "SELECT n AS id FROM batch(deploy.c, 10_000, '1 second')".to_string()
+        )
     );
-    let err = parse_statement("insert into deploy.x select * from batch(deploy.y, 10, '1 second')")
-        .unwrap_err();
+    // Parentheses around the query are optional.
+    assert_eq!(
+        insert_select("insert into deploy.x (select * from deploy.y)"),
+        ("x".to_string(), None, "SELECT * FROM deploy.y".to_string())
+    );
+    assert_eq!(
+        insert_select("insert into deploy.x (id) (select n from deploy.y)").1,
+        Some(vec!["id".to_string()])
+    );
+}
+
+#[test]
+fn streaming_inserts_require_a_plain_select() {
+    let err =
+        parse_statement("insert into deploy.x select n from deploy.a union select n from deploy.b")
+            .unwrap_err();
     assert!(
-        matches!(&err, ParseError::InsertSource(s) if s.contains("batch(deploy.y")),
+        matches!(&err, ParseError::Unsupported(s) if s.contains("insert ... select requires a select query")),
         "{err}"
     );
-    let err = parse_statement("insert into deploy.x (select * from t)").unwrap_err();
-    assert_eq!(err, ParseError::InsertSource("select ... from t".into()));
+    assert!(matches!(
+        parse_statement("insert into deploy.x select n from deploy.y extra junk"),
+        Err(ParseError::Syntax(_))
+    ));
 }
 
 #[test]

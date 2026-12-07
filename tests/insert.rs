@@ -210,19 +210,3 @@ async fn type_mismatches_and_bad_columns_error() {
     assert!(message.contains("has 1 value(s), expected 2"), "{message}");
     harness.shutdown().await;
 }
-
-#[tokio::test]
-async fn insert_select_is_not_supported_yet() {
-    let harness = Harness::start(1).await;
-    harness.sql("deploy echo() as e").await;
-    let message = sql_error(
-        &harness,
-        "insert into deploy.e select id, msg from deploy.x",
-    )
-    .await;
-    assert!(
-        message.contains("insert from select ... from deploy.x is not supported yet"),
-        "{message}"
-    );
-    harness.shutdown().await;
-}

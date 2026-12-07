@@ -169,3 +169,108 @@ fn timestamps_bools_and_intervals_convert() {
     let err = build(&schema, "insert into deploy.d (ts) values ('not a time')").unwrap_err();
     assert!(matches!(err, InsertError::InvalidValue { .. }), "{err}");
 }
+
+fn output(fields: Vec<Field>) -> SchemaRef {
+    Arc::new(Schema::new(fields))
+}
+
+#[test]
+fn mapping_matches_output_columns_by_name_and_fills_nulls() {
+    let out = output(vec![
+        Field::new("score", DataType::Float32, true),
+        Field::new("id", DataType::Int32, false),
+    ]);
+    let mapping = InsertMapping::new("d", &schema(), None, &out).unwrap();
+    assert_eq!(mapping.schema(), &schema());
+    let batch = arrow::record_batch::RecordBatch::try_new(
+        out,
+        vec![
+            Arc::new(arrow::array::Float32Array::from(vec![Some(0.5), None])),
+            Arc::new(arrow::array::Int32Array::from(vec![1, 2])),
+        ],
+    )
+    .unwrap();
+    let mapped = mapping.map(&batch).unwrap();
+    assert_eq!(mapped.schema(), schema());
+    assert_eq!(
+        mapped.column(0).as_primitive::<Int32Type>().values(),
+        &[1, 2]
+    );
+    assert_eq!(mapped.column(1).null_count(), 2);
+    assert_eq!(mapped.column(2).as_primitive::<Float32Type>().value(0), 0.5);
+}
+
+#[test]
+fn mapping_with_a_column_list_is_positional() {
+    let out = output(vec![
+        Field::new("n", DataType::Int32, false),
+        Field::new("text", DataType::Utf8, true),
+    ]);
+    let columns = vec!["id".to_string(), "msg".to_string()];
+    let mapping = InsertMapping::new("d", &schema(), Some(&columns), &out).unwrap();
+    let batch = arrow::record_batch::RecordBatch::try_new(
+        out,
+        vec![
+            Arc::new(arrow::array::Int32Array::from(vec![7])),
+            Arc::new(arrow::array::StringArray::from(vec!["x"])),
+        ],
+    )
+    .unwrap();
+    let mapped = mapping.map(&batch).unwrap();
+    assert_eq!(mapped.column(0).as_primitive::<Int32Type>().value(0), 7);
+    assert_eq!(mapped.column(1).as_string::<i32>().value(0), "x");
+    assert_eq!(mapped.column(2).null_count(), 1);
+}
+
+#[test]
+fn mapping_rejects_schema_mismatches() {
+    let id = || Field::new("id", DataType::Int32, false);
+    type Case = (Option<Vec<String>>, Vec<Field>, &'static str);
+    let cases: Vec<Case> = vec![
+        (
+            None,
+            vec![id(), Field::new("nope", DataType::Utf8, true)],
+            "column nope is not in the input schema of deployment d",
+        ),
+        (
+            None,
+            vec![Field::new("id", DataType::Int64, false)],
+            "column id of deployment d has type Int32, but the query outputs Int64",
+        ),
+        (
+            None,
+            vec![Field::new("msg", DataType::Utf8, true)],
+            "column id is not nullable and has no value",
+        ),
+        (
+            Some(vec!["id".into(), "id".into()]),
+            vec![id(), Field::new("x", DataType::Int32, false)],
+            "column id is listed more than once",
+        ),
+        (
+            Some(vec!["id".into()]),
+            vec![id(), Field::new("msg", DataType::Utf8, true)],
+            "the query has 2 output column(s), but 1 column(s) are listed",
+        ),
+    ];
+    for (columns, fields, message) in cases {
+        let err =
+            InsertMapping::new("d", &schema(), columns.as_deref(), &output(fields)).unwrap_err();
+        assert_eq!(err.to_string(), message);
+    }
+}
+
+#[test]
+fn mapping_rejects_a_null_in_a_non_nullable_column() {
+    let out = output(vec![Field::new("id", DataType::Int32, true)]);
+    let mapping = InsertMapping::new("d", &schema(), None, &out).unwrap();
+    let batch = arrow::record_batch::RecordBatch::try_new(
+        out,
+        vec![Arc::new(arrow::array::Int32Array::from(vec![
+            Some(1),
+            None,
+        ]))],
+    )
+    .unwrap();
+    assert!(matches!(mapping.map(&batch), Err(InsertError::Arrow(_))));
+}
