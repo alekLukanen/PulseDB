@@ -124,7 +124,29 @@ impl TestDb {
         task_input_buffer_batches: usize,
         insert_timeout_ms: u64,
     ) -> Self {
-        let ctx = TestContext::new();
+        Self::start_in(
+            TestContext::new(),
+            heartbeat_interval_ms,
+            heartbeat_missed_limit,
+            restart_backoff_base_ms,
+            restart_backoff_max_ms,
+            task_input_buffer_batches,
+            insert_timeout_ms,
+        )
+        .await
+    }
+
+    /// Like [`TestDb::start_with_input`], on the data dir of `ctx` (which may hold the
+    /// catalog of an earlier node).
+    pub async fn start_in(
+        ctx: TestContext,
+        heartbeat_interval_ms: u64,
+        heartbeat_missed_limit: u32,
+        restart_backoff_base_ms: u64,
+        restart_backoff_max_ms: u64,
+        task_input_buffer_batches: usize,
+        insert_timeout_ms: u64,
+    ) -> Self {
         // Bind port 0 and hand the listener to the node, so parallel tests never race for a
         // port between probing it and binding it.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -303,6 +325,7 @@ pub struct Harness {
     /// Ids of `workers`, in the same order.
     pub worker_ids: Vec<uuid::Uuid>,
     pub client: PulseClient,
+    config: HarnessConfig,
 }
 
 impl Harness {
@@ -317,7 +340,13 @@ impl Harness {
 
     /// Starts a node and the workers, and waits until every worker is connected.
     pub async fn start_with(config: HarnessConfig) -> Self {
-        let db = TestDb::start_with_input(
+        Self::start_in(TestContext::new(), config).await
+    }
+
+    /// Like [`Harness::start_with`], with the node's data dir in `ctx`.
+    async fn start_in(ctx: TestContext, config: HarnessConfig) -> Self {
+        let db = TestDb::start_in(
+            ctx,
             config.heartbeat_interval_ms,
             config.heartbeat_missed_limit,
             config.restart_backoff_base_ms,
@@ -347,6 +376,7 @@ impl Harness {
             workers,
             worker_ids,
             client,
+            config,
         }
     }
 
@@ -367,9 +397,27 @@ impl Harness {
         self.client.execute(sql).await?.collect_all().await
     }
 
+    /// Shuts everything down like [`Harness::shutdown`], keeping the node's data dir, then
+    /// starts a new node on it (which restores the catalog), new workers and a new client.
+    pub async fn restart(self) -> Self {
+        let config = self.config.clone();
+        self.restart_with(config).await
+    }
+
+    /// Like [`Harness::restart`], with new settings (e.g. a different number of workers).
+    pub async fn restart_with(self, config: HarnessConfig) -> Self {
+        let ctx = self.stop().await;
+        Self::start_in(ctx, config).await
+    }
+
     /// Cancels the workers, then the node, and waits for each to stop. Panics if one fails
     /// or does not stop within [`TIMEOUT`]. The node's data dir is removed afterwards.
     pub async fn shutdown(self) {
+        drop(self.stop().await);
+    }
+
+    /// Like [`Harness::shutdown`], returning the node's data dir instead of removing it.
+    async fn stop(self) -> TestContext {
         let Harness { db, workers, .. } = self;
         for worker in &workers {
             worker.ct.cancel();
@@ -391,6 +439,6 @@ impl Harness {
             .await
             .unwrap_or_else(|_| panic!("node did not stop within {TIMEOUT:?}"))
             .unwrap_or_else(|e| panic!("node panicked: {e}"));
-        drop(_ctx);
+        _ctx
     }
 }

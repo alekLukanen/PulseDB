@@ -4,7 +4,7 @@ use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tonic::transport::{server::TcpIncoming, Server};
-use tracing::info;
+use tracing::{error, info};
 
 use crate::{
     pkg::tokio_helpers,
@@ -20,7 +20,7 @@ use crate::{
         },
         scheduler::{
             registry::WorkerRegistry,
-            task_scheduler::{SchedulerConfig, TaskScheduler},
+            task_scheduler::{SchedulerConfig, SchedulerError, TaskScheduler},
         },
         sql::SqlEngine,
         storage::{StorageError, TableStorage},
@@ -37,6 +37,8 @@ pub enum WorkerError {
     CatalogError(#[from] CatalogError),
     #[error("storage error: {0}")]
     StorageError(#[from] StorageError),
+    #[error("scheduler error: {0}")]
+    SchedulerError(#[from] SchedulerError),
     #[error("failed to bind {addr}: {source}")]
     BindError {
         addr: SocketAddr,
@@ -53,7 +55,9 @@ pub struct Worker {
 }
 
 impl Worker {
-    /// Loads the catalog from `config.data_dir`.
+    /// Loads the catalog from `config.data_dir` and restores the deployments it records (their
+    /// tasks are `Pending` until workers that register the function connect). Streaming
+    /// queries are restored when the node starts serving.
     pub fn new(config: WorkerConfig) -> Result<Self, WorkerError> {
         let catalog = Arc::new(Catalog::load(&config.data_dir)?);
         let storage = Arc::new(TableStorage::new(catalog.clone())?);
@@ -71,6 +75,10 @@ impl Worker {
                 task_input_buffer_batches: config.task_input_buffer_batches,
             },
         );
+        let restored = scheduler.restore()?;
+        if !restored.is_empty() {
+            info!("restored {} deployment(s)", restored.len());
+        }
         Ok(Self {
             config,
             catalog,
@@ -133,14 +141,20 @@ impl Worker {
         .max_decoding_message_size(5 * 1024 * 1024)
         .max_encoding_message_size(5 * 1024 * 1024);
 
-        let pulse_client = PulseClientServer::new(PulseClientService::new(
-            SqlEngine::new(self.scheduler.clone(), self.storage.clone())
-                .with_insert_timeout(self.config.insert_timeout())
-                .with_shutdown(ct.child_token()),
-            ct.clone(),
-        ))
-        .max_decoding_message_size(5 * 1024 * 1024)
-        .max_encoding_message_size(5 * 1024 * 1024);
+        let engine = SqlEngine::new(self.scheduler.clone(), self.storage.clone())
+            .with_insert_timeout(self.config.insert_timeout())
+            .with_shutdown(ct.child_token());
+        // Restart the catalog's streaming queries before serving; their deployments were
+        // restored in `new`.
+        match engine.restore_queries().await {
+            Ok(ids) if !ids.is_empty() => info!("restored {} streaming query(ies)", ids.len()),
+            Ok(_) => {}
+            Err(err) => error!("cannot restore streaming queries: {}", err),
+        }
+        let queries = engine.streaming_queries().clone();
+        let pulse_client = PulseClientServer::new(PulseClientService::new(engine, ct.clone()))
+            .max_decoding_message_size(5 * 1024 * 1024)
+            .max_encoding_message_size(5 * 1024 * 1024);
 
         let scheduler = self.scheduler.clone();
         let scheduler_ct = ct.child_token();
@@ -158,6 +172,10 @@ impl Worker {
             .serve_with_incoming_shutdown(TcpIncoming::from(listener), ct.cancelled())
             .await;
 
+        // Graceful shutdown: let running queries finish their commit or cursor save, then
+        // stop the tasks and record them as pending, so the catalog is consistent for the
+        // next start.
+        queries.shutdown().await;
         scheduler_ct.cancel();
         let _ = scheduler_handle.await;
         served?;

@@ -388,6 +388,23 @@ impl StreamingQueries {
         self.remove_from_catalog(id)
     }
 
+    /// Graceful shutdown: cancels every query running here and waits for their tasks to
+    /// end, so no commit or cursor save is in flight. The queries stay in the catalog (with
+    /// their saved cursors) and are restarted on the next start.
+    pub async fn shutdown(&self) {
+        let entries: Vec<(String, Entry)> = self.lock().drain().collect();
+        for (_, entry) in &entries {
+            entry.ct.cancel();
+        }
+        for (id, entry) in entries {
+            if let Some(task) = entry.task {
+                if let Err(err) = task.await {
+                    error!(query = %id, error = %err, "streaming query task panicked");
+                }
+            }
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, HashMap<String, Entry>> {
         // The map is only touched by short critical sections that cannot panic.
         self.inner

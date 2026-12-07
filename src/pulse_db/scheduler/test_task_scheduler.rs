@@ -458,3 +458,86 @@ async fn running_tasks_get_input_queues_until_they_stop() {
         Err(InputError::Closed(_))
     ));
 }
+
+#[tokio::test]
+async fn shutdown_leaves_tasks_pending_and_restore_places_them_again() {
+    let f = Fixture::new(SchedulerConfig::default());
+    let (a, mut rx) = f.worker(4, vec![sig("f", vec![ArgType::Int64])]);
+    f.scheduler
+        .create_deployment(
+            "d",
+            "f",
+            vec![vec![ScalarValue::Int64(1)], vec![ScalarValue::Int64(2)]],
+        )
+        .unwrap();
+    let first = next_start(&mut rx).await;
+    let second = next_start(&mut rx).await;
+    f.wait_for(|f| f.task_states("d") == vec![TaskState::Running; 2])
+        .await;
+    // One task finished before the node stopped: it is never restarted.
+    f.registry
+        .report_task_status(a, second, Reported::Finished, None);
+    f.wait_for(|f| f.task_states("d").contains(&TaskState::Finished))
+        .await;
+
+    // Stopping the scheduler stops the running task and records it as pending.
+    f.ct.cancel();
+    match rx.recv().await.unwrap().unwrap().msg {
+        Some(db_message::Msg::StopTask(s)) => assert_eq!(s.task_id, first.to_string()),
+        other => panic!("unexpected {other:?}"),
+    }
+    let stored = |catalog: &Catalog| {
+        let d = catalog.deployment("d").unwrap().unwrap();
+        d.tasks
+            .iter()
+            .map(|t| (t.task_id, t.state, t.worker.clone()))
+            .collect::<Vec<_>>()
+    };
+    let mut expected = vec![
+        (first, TaskState::Pending, None),
+        (second, TaskState::Finished, None),
+    ];
+    expected.sort_by_key(|t| t.0);
+    let mut actual = stored(&f.catalog);
+    actual.sort_by_key(|t| t.0);
+    assert_eq!(actual, expected);
+
+    // A new node on the same catalog restores the deployment with the same tasks and args.
+    let catalog = Arc::new(Catalog::load(f._ctx.temp_dir()).unwrap());
+    let registry = WorkerRegistry::with_catalog(catalog.clone());
+    let exchanges = Arc::new(ExchangeRegistry::new(DEFAULT_SUBSCRIBER_BUFFER_BATCHES));
+    let scheduler = TaskScheduler::new(
+        registry.clone(),
+        catalog.clone(),
+        exchanges.clone(),
+        SchedulerConfig::default(),
+    );
+    assert_eq!(scheduler.restore().unwrap(), vec!["d".to_string()]);
+    assert!(exchanges.get("d").is_some());
+    let info = scheduler.deployment("d").unwrap();
+    assert_eq!(info.function, "f");
+    let task = |id| info.tasks.iter().find(|t| t.task_id == id).unwrap();
+    assert_eq!(task(first).state, TaskState::Pending);
+    assert_eq!(task(first).args, vec![ScalarValue::Int64(1)]);
+    assert_eq!(task(second).state, TaskState::Finished);
+    // Restoring twice does nothing.
+    assert!(scheduler.restore().unwrap().is_empty());
+
+    // The pending task is placed once a worker registering the function connects.
+    let ct = CancellationToken::new();
+    let run = scheduler.clone();
+    let run_ct = ct.clone();
+    tokio::spawn(async move { run.run(run_ct).await });
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    registry
+        .register(
+            "w".into(),
+            4,
+            vec![sig("f", vec![ArgType::Int64])],
+            tx,
+            CancellationToken::new(),
+        )
+        .unwrap();
+    assert_eq!(next_start(&mut rx).await, first);
+    ct.cancel();
+}

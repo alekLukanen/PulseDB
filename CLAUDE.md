@@ -15,7 +15,8 @@ The agreed v1 design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); follow 
 
 - `src/lib.rs` - library root
 - `src/bin/main.rs` - db worker binary (`main`)
-- `src/pulse_db/` - db worker, the gRPC server (`rpc/v1`, with proto conversions in `convert.rs`) and the
+- `src/pulse_db/` - db worker (`db/worker/instance.rs` wires everything together: restores deployments in
+  `Worker::new`, streaming queries before serving, and on shutdown stops queries, then the scheduler), the gRPC server (`rpc/v1`, with proto conversions in `convert.rs`) and the
   catalog (`catalog`, persisted to `<data_dir>/catalog.json`; `graph.rs` has the `DependencyGraph` of
   deployments and tables built from streaming queries' source -> target edges, which `create_query`
   uses to reject a query that would close a loop)
@@ -23,7 +24,9 @@ The agreed v1 design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); follow 
   persisted-signature checks, `StartTask`/`StopTask`, task status) and the task scheduler
   (`task_scheduler.rs`: create/drop/list deployments, placement, restarts with backoff,
   rescheduling on worker loss, task lifecycle events, deployment exchanges, `task_output` for
-  validating `PublishBatches` streams, `deployment_input` / `task_input` for input routing)
+  validating `PublishBatches` streams, `deployment_input` / `task_input` for input routing;
+  `restore` re-creates the catalog's deployments on startup with unfinished tasks `Pending`, and
+  when `run` stops it stops running tasks and records them `Pending`)
 - `src/pulse_db/input/` - `InputRouter`, one per deployment: a bounded input queue per running task
   (`task_input_buffer_batches`, created on placement, removed when the task stops), round-robin
   `send` that waits for queue space, validates against the function's `input_schema` and reports
@@ -74,11 +77,14 @@ The agreed v1 design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); follow 
   streaming table or `batch(...)` of either: each batch sent through the target's
   `InputRouter`, waiting for queue space and `paused` while the target has no running task;
   after each delivery a table source's last fully delivered `commit_seq` is saved as the
-  query's cursor; runtime state for `show queries`) and is the
+  query's cursor; runtime state for `show queries`; `shutdown` cancels every query and waits for
+  its task) and is the
   `DeploymentDropHook` that stops and removes a dropped deployment's queries; `drop table`
   (`stop_queries_of` the table, then `TableStorage::drop_table`) and `drop query`
   (`drop_query`) stop queries generically by the endpoints recorded in the catalog, waiting
-  for their tasks to end; `read_files.rs` has the
+  for their tasks to end; `SqlEngine::restore_queries` re-plans the catalog's streaming queries on
+  startup with their saved `query_start_ts`, table followers resuming after the saved cursors
+  (`TableFollowers::with_cursors`); `read_files.rs` has the
   `read_files('<path or glob>')` table function (`.parquet`, `.json` arrays, `.jsonl`/`.ndjson`
   by extension; relative paths against the working directory, overridable with
   `SqlEngine::with_read_files_base_dir`; per-file schemas merged, null/int64->float64 widening,
@@ -90,7 +96,7 @@ The agreed v1 design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); follow 
 - `src/pulse_worker/` - client worker (`worker/session.rs` runs one `WorkerSession`)
 - `tests/` - end-to-end tests with an in-process node and workers (harness in `tests/common/`:
   `Harness` starts a node, N workers with the standard test functions in `functions.rs` (`counter`, `echo`, `fail`, `idle`, `never_reads`, `tagged`) and a
-  `pulse_client`; `wait_until` polls instead of sleeping)
+  `pulse_client`; `Harness::restart` restarts everything on the same `data_dir`; `wait_until` polls instead of sleeping)
 - `src/pkg/` - tokio helpers, Arrow IPC helpers (`arrow_ipc`), shared test utilities (`test_utils`)
 - `proto/v1/pulse.proto` - gRPC service definition
 - `build.rs` - proto codegen
