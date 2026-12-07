@@ -17,7 +17,9 @@ use crate::pulse_db::catalog::{self, Catalog, CatalogError, TaskState, TaskUpdat
 use crate::pulse_db::exchange::{Exchange, ExchangeRegistry};
 use crate::pulse_db::input::{InputError, InputRouter, DEFAULT_TASK_INPUT_BUFFER_BATCHES};
 use crate::pulse_db::rpc::v1::convert::TaskState as ReportedState;
-use crate::pulse_db::scheduler::convert::{scalar_to_catalog, signature_from_catalog};
+use crate::pulse_db::scheduler::convert::{
+    scalar_from_catalog, scalar_to_catalog, signature_from_catalog,
+};
 use crate::pulse_db::scheduler::registry::{RegistryError, RegistryEvent, WorkerRegistry};
 use crate::pulse_worker::function::{ArgType, ScalarValue};
 
@@ -386,6 +388,83 @@ impl TaskScheduler {
         Ok(info)
     }
 
+    /// Re-creates the deployments recorded in the catalog by an earlier run of the node (see
+    /// `docs/ARCHITECTURE.md` §11): each gets its input router and exchange back, and every
+    /// task that had not finished becomes `Pending` with no worker, so [`TaskScheduler::run`]
+    /// places it once a worker that registered the function connects. `Finished` tasks stay
+    /// finished (they are never restarted). The new task states are recorded in the catalog.
+    /// Deployments already known here are skipped. Returns the names of the restored
+    /// deployments.
+    pub fn restore(&self) -> Result<Vec<String>, SchedulerError> {
+        let catalog_state = self.inner.catalog.snapshot()?;
+        let mut state = self.lock();
+        let mut restored = Vec::new();
+        for deployment in catalog_state.deployments.into_values() {
+            let name = deployment.name;
+            if state.deployments.contains_key(&name) {
+                continue;
+            }
+            let Some(func) = catalog_state.functions.get(&deployment.function) else {
+                warn!(
+                    "cannot restore deployment {}: function {} is not in the catalog",
+                    name, deployment.function
+                );
+                continue;
+            };
+            let sig = signature_from_catalog(func);
+            let input = Arc::new(InputRouter::new(
+                &name,
+                sig.input_schema.clone(),
+                self.inner.config.task_input_buffer_batches,
+            ));
+            let mut ids = Vec::with_capacity(deployment.tasks.len());
+            for task in deployment.tasks {
+                let task_state = match task.state {
+                    TaskState::Finished => TaskState::Finished,
+                    _ => TaskState::Pending,
+                };
+                if task_state != task.state || task.worker.is_some() {
+                    state.dirty.push(task.task_id);
+                }
+                ids.push(task.task_id);
+                state.tasks.insert(
+                    task.task_id,
+                    TaskEntry {
+                        deployment: name.clone(),
+                        function: deployment.function.clone(),
+                        args: task.args.iter().map(scalar_from_catalog).collect(),
+                        state: task_state,
+                        worker: None,
+                        restarts: 0,
+                        failures: 0,
+                        started_at: None,
+                        retry_at: None,
+                        running: None,
+                        input: input.clone(),
+                    },
+                );
+            }
+            state.deployments.insert(
+                name.clone(),
+                DeploymentEntry {
+                    function: deployment.function.clone(),
+                    output_schema: sig.output_schema.clone(),
+                    input,
+                    tasks: ids,
+                },
+            );
+            if let Err(err) = self.inner.exchanges.create(&name) {
+                warn!("exchange of deployment {}: {}", name, err);
+            }
+            info!("restored deployment {} of {}", name, deployment.function);
+            restored.push(name);
+        }
+        self.flush(&mut state);
+        drop(state);
+        self.inner.wake.notify_one();
+        Ok(restored)
+    }
+
     /// Sends `StopTask` for every running task of the deployment, closes its input router,
     /// closes and removes its exchange and removes it from the catalog. Its function's signature is forgotten if
     /// nothing else uses it.
@@ -394,7 +473,7 @@ impl TaskScheduler {
         let known = state.deployments.contains_key(name);
         match self.inner.catalog.drop_deployment(name) {
             Ok(_) => {}
-            // Deployments of an earlier run are only in the catalog (they are not restored).
+            // Kept in memory after the catalog lost it (e.g. a catalog write failed).
             Err(CatalogError::DeploymentNotFound(_)) if known => {}
             Err(CatalogError::DeploymentNotFound(name)) => {
                 return Err(SchedulerError::DeploymentNotFound(name))
@@ -574,6 +653,32 @@ impl TaskScheduler {
                 },
             }
         }
+        self.release_tasks();
+    }
+
+    /// On shutdown: stops every running task on its worker and records it as `Pending` with
+    /// no worker (a failed task as `Pending` too), so the catalog says what the next start
+    /// will do with it.
+    fn release_tasks(&self) {
+        let mut state = self.lock();
+        let State { tasks, dirty, .. } = &mut *state;
+        for (task_id, task) in tasks.iter_mut() {
+            if !matches!(task.state, TaskState::Running | TaskState::Failed) {
+                continue;
+            }
+            if let Some(worker_id) = task.worker {
+                if let Err(err) = self.inner.registry.stop_task(worker_id, *task_id) {
+                    debug!("cannot stop task {}: {}", task_id, err);
+                }
+            }
+            task.state = TaskState::Pending;
+            task.worker = None;
+            task.started_at = None;
+            task.retry_at = None;
+            task.stop_running(*task_id);
+            dirty.push(*task_id);
+        }
+        self.flush(&mut state);
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {

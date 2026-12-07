@@ -30,7 +30,7 @@ use crate::pulse_db::sql::insert::{
 use crate::pulse_db::sql::live_tail::DeploymentSources;
 use crate::pulse_db::sql::parser::{parse_statement, split_statements, ParseError, Statement};
 use crate::pulse_db::sql::planner::{
-    plan_select, select_source, PlanError, SourceRef, SourceRegistry,
+    plan_select, select_source, PlanError, SelectPipeline, SourceRef, SourceRegistry,
 };
 use crate::pulse_db::sql::read_files::{ReadFiles, READ_FILES};
 use crate::pulse_db::sql::streaming::{QueryState, StreamingQueries};
@@ -72,6 +72,8 @@ pub enum SqlError {
         "insert ... select requires a deploy.<name>, streaming table or batch(...) source in v1, got {0}"
     )]
     StreamingInsertSource(String),
+    #[error("streaming query {0}: its statement does not match its kind or target")]
+    RestoreMismatch(String),
     #[error("statement cancelled")]
     Cancelled,
     #[error("result receiver closed")]
@@ -108,7 +110,7 @@ impl SqlEngine {
             .with_deployments(Arc::new(DeploymentSources::new(scheduler.clone())))
             .with_table_function(READ_FILES, Arc::new(ReadFiles::new()));
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-        let streaming_sources = streaming_sources(&scheduler, &storage, &clock);
+        let streaming_sources = streaming_sources(&scheduler, &storage, &clock, &BTreeMap::new());
         let queries = StreamingQueries::new(storage.clone(), CancellationToken::new());
         Self {
             scheduler,
@@ -148,7 +150,8 @@ impl SqlEngine {
 
     /// Replaces the clock `now()` is read from (the system clock by default).
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
-        self.streaming_sources = streaming_sources(&self.scheduler, &self.storage, &clock);
+        self.streaming_sources =
+            streaming_sources(&self.scheduler, &self.storage, &clock, &BTreeMap::new());
         self.clock = clock;
         self
     }
@@ -347,16 +350,9 @@ impl SqlEngine {
         };
 
         let query_start_ts = self.clock.now_micros();
-        let planned = tokio::select! {
-            _ = ct.cancelled() => return Err(SqlError::Cancelled),
-            planned = plan_select(query, &self.streaming_sources, EvalContext::new(query_start_ts)) => planned?,
-        };
-        // `now()` is evaluated once per window; `query_start_ts()` stays the time the query
-        // was created (the catalog's `StreamingQuery::query_start_ts`).
-        let clock = self.clock.clone();
-        let start_ctx = EvalContext::new(query_start_ts);
-        let pipeline =
-            planned.with_context_fn(Box::new(move || start_ctx.with_now(clock.now_micros())));
+        let pipeline = self
+            .plan_streaming(query, query_start_ts, &BTreeMap::new(), ct)
+            .await?;
 
         self.storage
             .create_table(name, pipeline.schema().clone(), true)?;
@@ -418,16 +414,9 @@ impl SqlEngine {
         };
 
         let query_start_ts = self.clock.now_micros();
-        let planned = tokio::select! {
-            _ = ct.cancelled() => return Err(SqlError::Cancelled),
-            planned = plan_select(query, &self.streaming_sources, EvalContext::new(query_start_ts)) => planned?,
-        };
-        // `now()` is evaluated once per batch (or window); `query_start_ts()` stays the time
-        // the query was created.
-        let clock = self.clock.clone();
-        let start_ctx = EvalContext::new(query_start_ts);
-        let pipeline =
-            planned.with_context_fn(Box::new(move || start_ctx.with_now(clock.now_micros())));
+        let pipeline = self
+            .plan_streaming(query, query_start_ts, &BTreeMap::new(), ct)
+            .await?;
         let mapping = InsertMapping::new(deployment, &input_schema, columns, pipeline.schema())?;
 
         let query = StreamingQuery {
@@ -463,6 +452,117 @@ impl SqlEngine {
             return Err(err);
         }
         Ok(query.id)
+    }
+
+    /// Plans the `select` of a streaming query over the streaming sources. `now()` is
+    /// evaluated once per batch (or window); `query_start_ts()` stays `query_start_ts`, the
+    /// time the query was created (the catalog's `StreamingQuery::query_start_ts`). Table
+    /// followers start after their table's entry in `cursors` (from the first commit if none).
+    async fn plan_streaming(
+        &self,
+        query: &sqlparser::ast::Query,
+        query_start_ts: i64,
+        cursors: &BTreeMap<String, u64>,
+        ct: &CancellationToken,
+    ) -> Result<SelectPipeline, SqlError> {
+        let restored;
+        let sources = if cursors.is_empty() {
+            &self.streaming_sources
+        } else {
+            restored = streaming_sources(&self.scheduler, &self.storage, &self.clock, cursors);
+            &restored
+        };
+        let planned = tokio::select! {
+            _ = ct.cancelled() => return Err(SqlError::Cancelled),
+            planned = plan_select(query, sources, EvalContext::new(query_start_ts)) => planned?,
+        };
+        let clock = self.clock.clone();
+        let start_ctx = EvalContext::new(query_start_ts);
+        Ok(planned.with_context_fn(Box::new(move || start_ctx.with_now(clock.now_micros()))))
+    }
+
+    /// Restarts every streaming query recorded in the catalog by an earlier run of the node
+    /// (see `docs/ARCHITECTURE.md` §11), with its saved `query_start_ts`; table followers
+    /// resume after the query's saved cursors. The query's deployments must have been
+    /// restored in the scheduler first ([`TaskScheduler::restore`]). A query that cannot be
+    /// restarted (its statement no longer plans, e.g. a source is missing) is logged and stays
+    /// in the catalog as `stopped`. Queries already running here are skipped. Returns the ids
+    /// of the restarted queries.
+    pub async fn restore_queries(&self) -> Result<Vec<String>, SqlError> {
+        let ct = CancellationToken::new();
+        let mut restored = Vec::new();
+        for query in self.catalog.snapshot()?.queries.into_values() {
+            if self.queries.state(&query.id) != QueryState::Stopped {
+                continue;
+            }
+            match self.restore_query(&query, &ct).await {
+                Ok(()) => {
+                    tracing::info!(query = %query.id, "restored streaming query");
+                    restored.push(query.id);
+                }
+                Err(err) => {
+                    tracing::error!(query = %query.id, error = %err, "cannot restore streaming query")
+                }
+            }
+        }
+        Ok(restored)
+    }
+
+    /// Re-plans the persisted statement of `query` and starts it.
+    async fn restore_query(
+        &self,
+        query: &StreamingQuery,
+        ct: &CancellationToken,
+    ) -> Result<(), SqlError> {
+        match (parse_statement(&query.sql)?, query.kind, &query.target) {
+            (
+                Statement::CreateTableAs {
+                    name,
+                    query: select,
+                    ..
+                },
+                QueryKind::CreateTableAs,
+                QueryEndpoint::Table(target),
+            ) if &name == target => {
+                if self.catalog.table(&name)?.is_none() {
+                    return Err(CatalogError::TableNotFound(name).into());
+                }
+                let pipeline = self
+                    .plan_streaming(&select, query.query_start_ts, &query.cursors, ct)
+                    .await?;
+                self.queries.start_create_table_as(query, name, pipeline);
+                Ok(())
+            }
+            (
+                Statement::InsertSelect {
+                    deployment,
+                    columns,
+                    query: select,
+                    ..
+                },
+                QueryKind::StreamingInsert,
+                QueryEndpoint::Deployment(target),
+            ) if &deployment == target => {
+                let router = self.scheduler.deployment_input(&deployment)?;
+                let input_schema = router
+                    .input_schema()
+                    .cloned()
+                    .ok_or_else(|| SchedulerError::NoInputSchema(deployment.clone()))?;
+                let pipeline = self
+                    .plan_streaming(&select, query.query_start_ts, &query.cursors, ct)
+                    .await?;
+                let mapping = InsertMapping::new(
+                    &deployment,
+                    &input_schema,
+                    columns.as_deref(),
+                    pipeline.schema(),
+                )?;
+                self.queries
+                    .start_streaming_insert(query, router, mapping, pipeline);
+                Ok(())
+            }
+            _ => Err(SqlError::RestoreMismatch(query.id.clone())),
+        }
     }
 
     /// The error to report if a source table of `query` no longer exists.
@@ -671,16 +771,20 @@ impl SqlEngine {
 
 /// The sources of streaming queries: `deploy.<name>` over blocking subscriptions, streaming
 /// tables through table followers (pruning with `clock`'s `now()`), and `batch(...)` of either.
+/// Table followers start after their table's entry in `cursors`.
 fn streaming_sources(
     scheduler: &TaskScheduler,
     storage: &Arc<TableStorage>,
     clock: &Arc<dyn Clock>,
+    cursors: &BTreeMap<String, u64>,
 ) -> SourceRegistry {
     let blocking = Arc::new(DeploymentSources::with_mode(
         scheduler.clone(),
         SubscriberMode::Blocking,
     ));
-    let followers = Arc::new(TableFollowers::with_clock(storage.clone(), clock.clone()));
+    let followers = Arc::new(
+        TableFollowers::with_clock(storage.clone(), clock.clone()).with_cursors(cursors.clone()),
+    );
     let streams = SourceRegistry::new()
         .with_deployments(blocking.clone())
         .with_tables(followers.clone());

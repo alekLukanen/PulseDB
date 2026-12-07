@@ -15,9 +15,10 @@
 //! **Cursor:** a follower reports, through [`BatchSource::delivered_through`], the last
 //! `commit_seq` all of whose rows it has returned. Streaming queries save that as the query's
 //! cursor once the batches are delivered to the target, and a follower can resume after a
-//! saved cursor ([`TableFollowers::open_after`]).
+//! saved cursor ([`TableFollowers::open_after`], or [`TableFollowers::with_cursors`] for a
+//! restored query).
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use arrow::datatypes::SchemaRef;
@@ -38,6 +39,9 @@ use crate::pulse_db::storage::{hidden, TableStorage};
 pub struct TableFollowers {
     storage: Arc<TableStorage>,
     clock: Arc<dyn Clock>,
+    /// Saved cursors by table name: a resolved follower of one of these tables starts after
+    /// its cursor (a restored streaming query).
+    cursors: BTreeMap<String, u64>,
 }
 
 impl TableFollowers {
@@ -48,7 +52,18 @@ impl TableFollowers {
 
     /// Followers whose pruning `now()` is read from `clock`.
     pub fn with_clock(storage: Arc<TableStorage>, clock: Arc<dyn Clock>) -> Self {
-        Self { storage, clock }
+        Self {
+            storage,
+            clock,
+            cursors: BTreeMap::new(),
+        }
+    }
+
+    /// Followers that the resolver opens after the saved `cursors` (table name to the last
+    /// fully delivered `commit_seq`), for restoring a streaming query.
+    pub fn with_cursors(mut self, cursors: BTreeMap<String, u64>) -> Self {
+        self.cursors = cursors;
+        self
     }
 
     /// A follower of table `name` from its first commit.
@@ -126,7 +141,12 @@ impl SourceResolver for TableFollowers {
     ) -> BoxFuture<'a, Result<Box<dyn BatchSource>, PlanError>> {
         let res = match source {
             SourceRef::Table { name } => self
-                .open(name, scan.filter, scan.ctx)
+                .open_after(
+                    name,
+                    self.cursors.get(name).copied().unwrap_or(0),
+                    scan.filter,
+                    scan.ctx,
+                )
                 .map(|s| Box::new(s) as Box<dyn BatchSource>),
             other => Err(PlanError::UnknownSource(other.to_string())),
         };

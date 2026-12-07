@@ -247,3 +247,24 @@ async fn windows_report_only_commits_whose_rows_were_all_yielded() {
     assert_eq!(ids(&next(&mut windows).await), vec![4, 5, 6]);
     assert_eq!(windows.delivered_through(), Some(3));
 }
+
+#[tokio::test]
+async fn resolved_followers_resume_after_their_saved_cursors() {
+    use super::planner::{SourceRef, SourceResolver};
+    let fx = Fixture::new();
+    fx.commit(&[1]).await;
+    fx.commit(&[2]).await;
+    let followers = fx
+        .followers
+        .clone()
+        .with_cursors([("t".to_string(), 1)].into_iter().collect());
+    let mut follower = followers
+        .resolve(&SourceRef::Table {
+            name: "t".to_string(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(follower.delivered_through(), Some(1));
+    let batch = follower.next_batch().await.unwrap().unwrap();
+    assert_eq!(ids(&batch), vec![2]);
+}
