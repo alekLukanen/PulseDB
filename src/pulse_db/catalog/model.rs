@@ -133,6 +133,15 @@ pub enum QueryEndpoint {
     Table(String),
 }
 
+impl std::fmt::Display for QueryEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            QueryEndpoint::Deployment(name) => write!(f, "deploy.{name}"),
+            QueryEndpoint::Table(name) => f.write_str(name),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StreamingQuery {
     pub id: String,

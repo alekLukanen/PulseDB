@@ -394,3 +394,25 @@ fn update_tasks_sets_state_and_worker() {
     assert_eq!(task.state, TaskState::Running);
     assert_eq!(task.worker.as_deref(), Some("w"));
 }
+
+#[test]
+fn create_query_rejects_loops() {
+    let ctx = TestContext::new();
+    let catalog = Catalog::load(ctx.temp_dir()).unwrap();
+    // q1 is t -> deploy.d; deploy.d -> t closes a loop through the table.
+    catalog.create_query(query("q1")).unwrap();
+    let mut closing = query("q2");
+    closing.sources = vec![QueryEndpoint::Deployment("d".to_string())];
+    closing.target = QueryEndpoint::Table("t".to_string());
+    let err = catalog.create_query(closing).unwrap_err();
+    assert!(matches!(err, CatalogError::QueryLoop(_)));
+    assert_eq!(
+        err.to_string(),
+        "streaming query would create a loop: deploy.d -> t -> deploy.d"
+    );
+    assert_eq!(catalog.snapshot().unwrap().queries.len(), 1);
+    // Reloading keeps only the accepted query.
+    drop(catalog);
+    let reloaded = Catalog::load(ctx.temp_dir()).unwrap();
+    assert!(reloaded.query("q2").unwrap().is_none());
+}

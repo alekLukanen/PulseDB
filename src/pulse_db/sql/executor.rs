@@ -725,10 +725,7 @@ pub fn query_kind_name(kind: QueryKind) -> &'static str {
 }
 
 fn endpoint_name(endpoint: &QueryEndpoint) -> String {
-    match endpoint {
-        QueryEndpoint::Deployment(name) => format!("deploy.{name}"),
-        QueryEndpoint::Table(name) => name.clone(),
-    }
+    endpoint.to_string()
 }
 
 /// One row per table, sorted by name.
