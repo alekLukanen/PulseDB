@@ -321,8 +321,12 @@ async fn schema_mismatches_and_bad_sources_are_rejected_when_created() {
             "nope not found",
         ),
         (
-            "insert into deploy.e (id) select n from t",
-            "requires a deploy.<name> or batch(deploy.<name>, ...) source",
+            "insert into deploy.e (id) select n from nope",
+            "unknown source: nope",
+        ),
+        (
+            "insert into deploy.e (id) select n from read_files('x.json')",
+            "requires a deploy.<name>, streaming table or batch(...) source",
         ),
         (
             "insert into deploy.e (id) select n from deploy.missing",

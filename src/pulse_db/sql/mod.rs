@@ -11,6 +11,7 @@ pub mod planner;
 pub mod projection;
 pub mod read_files;
 pub mod streaming;
+pub mod table_follower;
 pub mod table_source;
 
 pub use batch::{
@@ -29,6 +30,7 @@ pub use planner::{
 pub use projection::{filter_batch, filter_mask, Projection};
 pub use read_files::{FileFormat, FilesSource, ReadFiles, ReadFilesError, READ_FILES};
 pub use streaming::{QueryState, StreamingQueries};
+pub use table_follower::{TableFollower, TableFollowers};
 pub use table_source::{TableSource, TableSources};
 
 #[cfg(test)]
@@ -51,5 +53,7 @@ mod test_planner;
 mod test_projection;
 #[cfg(test)]
 mod test_read_files;
+#[cfg(test)]
+mod test_table_follower;
 #[cfg(test)]
 mod test_table_source;

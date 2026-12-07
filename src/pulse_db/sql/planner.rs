@@ -60,6 +60,13 @@ pub trait BatchSource: Send {
     fn dropped_batches(&self) -> u64 {
         0
     }
+
+    /// For table followers: assuming every batch returned so far has been delivered, the last
+    /// `commit_seq` of the followed table all of whose rows are delivered (the query's
+    /// cursor). `None` for sources that do not follow a table.
+    fn delivered_through(&self) -> Option<u64> {
+        None
+    }
 }
 
 impl<S: BatchSource + ?Sized> BatchSource for Box<S> {
@@ -73,6 +80,10 @@ impl<S: BatchSource + ?Sized> BatchSource for Box<S> {
 
     fn dropped_batches(&self) -> u64 {
         (**self).dropped_batches()
+    }
+
+    fn delivered_through(&self) -> Option<u64> {
+        (**self).delivered_through()
     }
 }
 
@@ -224,6 +235,8 @@ pub struct SelectPipeline {
     remaining: Option<u64>,
     context: ContextFn,
     done: bool,
+    /// Set when the `limit` cut a source batch short: the source's progress before that batch.
+    truncated_through: Option<Option<u64>>,
 }
 
 impl fmt::Debug for SelectPipeline {
@@ -260,6 +273,16 @@ impl SelectPipeline {
         self.source.dropped_batches()
     }
 
+    /// For a table follower source: the last `commit_seq` all of whose rows have been
+    /// delivered, assuming every batch this pipeline returned so far has been delivered (see
+    /// [`BatchSource::delivered_through`]). `None` for other sources.
+    pub fn delivered_through(&self) -> Option<u64> {
+        match self.truncated_through {
+            Some(through) => through,
+            None => self.source.delivered_through(),
+        }
+    }
+
     /// Replaces the fixed context given to [`plan_select`] with one taken from `context` for
     /// each source batch (per incoming batch for raw streams, per window for `batch()`).
     pub fn with_context_fn(mut self, context: ContextFn) -> Self {
@@ -275,6 +298,7 @@ impl SelectPipeline {
                 self.done = true;
                 return Ok(None);
             }
+            let before = self.source.delivered_through();
             let Some(batch) = self.source.next_batch().await? else {
                 self.done = true;
                 return Ok(None);
@@ -292,6 +316,7 @@ impl SelectPipeline {
             }
             let batch = match self.remaining {
                 Some(remaining) if (batch.num_rows() as u64) > remaining => {
+                    self.truncated_through = Some(before);
                     batch.slice(0, remaining as usize)
                 }
                 _ => batch,
@@ -350,6 +375,7 @@ pub async fn plan_select(
         remaining,
         context: Box::new(move || ctx),
         done: false,
+        truncated_through: None,
     })
 }
 

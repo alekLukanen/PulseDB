@@ -424,8 +424,8 @@ async fn create_table_as_errors_create_nothing() {
             "create table ... as requires a batch(...) source in v1, got existing",
         ),
         (
-            "create table t as select * from batch(existing, 1, '1 second')",
-            "unsupported in v1: batch() source existing (only deploy.<name> streams are supported)",
+            "create table t as select * from batch(a.b, 1, '1 second')",
+            "unsupported in v1: batch() source a.b (only deploy.<name> streams and streaming tables are supported)",
         ),
         (
             "create table t as select * from batch(deploy.c, 0, '1 second')",

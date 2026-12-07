@@ -2,7 +2,7 @@
 //! `docs/ARCHITECTURE.md` §10.5).
 //!
 //! [`Windower`] reads any planner [`BatchSource`] (an exchange subscriber through
-//! [`SubscriberSource`], later a streaming table follower) and yields [`Window`]s: a window flushes when it holds `n` rows or when `interval`
+//! [`SubscriberSource`], or a streaming table follower) and yields [`Window`]s: a window flushes when it holds `n` rows or when `interval`
 //! has elapsed since it opened (its first row was buffered), whichever comes first. Input
 //! batches are split so no window exceeds `n` rows, empty windows are never yielded, and the
 //! remaining rows are flushed when the source ends. The source's `next_batch` must be cancel
@@ -23,7 +23,7 @@ use tokio::time::Instant;
 
 use super::deploy::interval_value;
 use super::parser::name;
-use super::planner::{BatchSource, BoxFuture, PlanError, SourceRef, SourceResolver};
+use super::planner::{BatchSource, BoxFuture, PlanError, Scan, SourceRef, SourceResolver};
 use crate::pulse_db::exchange::Subscriber;
 
 const NANOS_PER_DAY: i128 = 86_400 * 1_000_000_000;
@@ -163,33 +163,43 @@ pub fn to_duration(value: IntervalMonthDayNano) -> Result<Duration, String> {
 
 /// Resolves the `batch(source, n, 'interval')` table function: checks the args, opens the
 /// inner source through `streams` and windows it. Each window is yielded as one batch by a
-/// [`WindowSource`]. In v1 the inner source must be a deployment stream, `deploy.<name>`.
+/// [`WindowSource`]. The inner source is a deployment stream, `deploy.<name>`, or a streaming
+/// table (a table follower), opened with the query's [`Scan`] so a follower can prune commits.
 pub struct BatchSources {
     streams: std::sync::Arc<dyn SourceResolver>,
 }
 
 impl BatchSources {
     /// `streams` opens the inner `deploy.<name>` sources (lossy for ad-hoc queries, blocking
-    /// for persisted streaming queries).
+    /// for persisted streaming queries) and table sources (followers for streaming queries).
     pub fn new(streams: std::sync::Arc<dyn SourceResolver>) -> Self {
         Self { streams }
     }
 
-    async fn open(&self, args: &[Expr]) -> Result<WindowSource<Box<dyn BatchSource>>, PlanError> {
+    async fn open(
+        &self,
+        args: &[Expr],
+        scan: Scan<'_>,
+    ) -> Result<WindowSource<Box<dyn BatchSource>>, PlanError> {
         let args = BatchArgs::from_exprs(args).map_err(|e| PlanError::Source(Box::new(e)))?;
-        let inner = match args.source.split_once('.') {
-            Some(("deploy", name)) if !name.contains('.') => SourceRef::Deployment {
-                name: name.to_string(),
-            },
-            _ => {
-                return Err(PlanError::Unsupported(format!(
-                    "batch() source {} (only deploy.<name> streams are supported)",
-                    args.source
-                )))
-            }
-        };
-        let source = self.streams.resolve(&inner).await?;
+        let inner = stream_source(&args.source)?;
+        let source = self.streams.resolve_scan(&inner, scan).await?;
         Ok(WindowSource::new(Windower::from_args(source, &args)))
+    }
+}
+
+/// The source named by a `batch()` source argument: `deploy.<name>` or a table name.
+pub fn stream_source(source: &str) -> Result<SourceRef, PlanError> {
+    match source.split_once('.') {
+        Some(("deploy", name)) if !name.contains('.') => Ok(SourceRef::Deployment {
+            name: name.to_string(),
+        }),
+        None => Ok(SourceRef::Table {
+            name: source.to_string(),
+        }),
+        _ => Err(PlanError::Unsupported(format!(
+            "batch() source {source} (only deploy.<name> streams and streaming tables are supported)"
+        ))),
     }
 }
 
@@ -198,10 +208,24 @@ impl SourceResolver for BatchSources {
         &'a self,
         source: &'a SourceRef,
     ) -> BoxFuture<'a, Result<Box<dyn BatchSource>, PlanError>> {
+        self.resolve_scan(
+            source,
+            Scan {
+                filter: None,
+                ctx: super::expr::EvalContext::new(0),
+            },
+        )
+    }
+
+    fn resolve_scan<'a>(
+        &'a self,
+        source: &'a SourceRef,
+        scan: Scan<'a>,
+    ) -> BoxFuture<'a, Result<Box<dyn BatchSource>, PlanError>> {
         Box::pin(async move {
             match source {
                 SourceRef::TableFunction { name, args } if name == "batch" => self
-                    .open(args)
+                    .open(args, scan)
                     .await
                     .map(|s| Box::new(s) as Box<dyn BatchSource>),
                 other => Err(PlanError::UnknownSource(other.to_string())),
@@ -242,6 +266,10 @@ impl<S: BatchSource> BatchSource for WindowSource<S> {
 
     fn dropped_batches(&self) -> u64 {
         self.windower.dropped_batches()
+    }
+
+    fn delivered_through(&self) -> Option<u64> {
+        self.windower.delivered_through()
     }
 }
 
@@ -334,6 +362,10 @@ pub struct Windower<S> {
     /// When the open window must flush; `None` while it is empty.
     deadline: Option<Instant>,
     ended: bool,
+    /// The source's [`BatchSource::delivered_through`] before its last batch was read.
+    before_last_batch: Option<u64>,
+    /// The source's progress covered by the windows yielded so far.
+    yielded_through: Option<u64>,
 }
 
 impl<S: BatchSource> Windower<S> {
@@ -345,6 +377,12 @@ impl<S: BatchSource> Windower<S> {
     /// Batches the source dropped so far because its consumer was slow.
     pub fn dropped_batches(&self) -> u64 {
         self.source.dropped_batches()
+    }
+
+    /// For a table follower source: the last `commit_seq` all of whose rows are in the windows
+    /// yielded so far (see [`BatchSource::delivered_through`]).
+    pub fn delivered_through(&self) -> Option<u64> {
+        self.yielded_through
     }
 
     /// Panics if `rows` is 0; [`BatchArgs`] guarantees it is not.
@@ -359,6 +397,8 @@ impl<S: BatchSource> Windower<S> {
             window_rows: 0,
             deadline: None,
             ended: false,
+            before_last_batch: None,
+            yielded_through: None,
         }
     }
 
@@ -381,12 +421,16 @@ impl<S: BatchSource> Windower<S> {
                 return Ok(self.flush());
             }
             let deadline = self.deadline;
+            let before = self.source.delivered_through();
             tokio::select! {
                 biased;
                 _ = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now)),
                     if deadline.is_some() => return Ok(self.flush()),
                 batch = self.source.next_batch() => match batch? {
-                    Some(batch) => self.pending.push_back(batch),
+                    Some(batch) => {
+                        self.before_last_batch = before;
+                        self.pending.push_back(batch);
+                    }
                     None => self.ended = true,
                 },
             }
@@ -416,6 +460,13 @@ impl<S: BatchSource> Windower<S> {
         if self.window_rows == 0 {
             return None;
         }
+        // Rows left in `pending` (the rest of the last source batch) are not in this window,
+        // so only the progress made before that batch is covered.
+        self.yielded_through = if self.pending.is_empty() {
+            self.source.delivered_through()
+        } else {
+            self.before_last_batch
+        };
         let num_rows = std::mem::take(&mut self.window_rows);
         Some(Window {
             batches: std::mem::take(&mut self.window),
