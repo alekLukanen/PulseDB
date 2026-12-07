@@ -60,15 +60,21 @@ The agreed v1 design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); follow 
   `table_source.rs` provides the table source for snapshot `select`s (the commit list is taken
   when the query starts, pruned by `and`-ed comparisons of the hidden columns with constants
   passed in the planner's `Scan`, and read one commit at a time through `TableStorage`);
+  `table_follower.rs` has `TableFollowers`/`TableFollower`, the streaming-table source of
+  streaming statements (backfills commits in `commit_seq` order, then follows
+  `TableStorage::subscribe` notifications; prunes commits like `table_source.rs`; ends when the
+  table is dropped; reports `BatchSource::delivered_through`, which `Windower` and
+  `SelectPipeline` pass on for the cursor);
   `batch.rs` has the `batch(source, n, 'interval')` windowing operator (`Windower` over any
   planner `BatchSource`, yielding `Window`s), `BatchArgs` argument checking
   (`parser::parse_sql` accepts `10_000`-style numbers) and the `BatchSources` resolver
   (`WindowSource` yields one batch per window); `streaming.rs` has `StreamingQueries`, which
   runs persisted streaming queries as tokio tasks (`create table ... as`: blocking
-  subscription, one commit per window; streaming `insert ... select` from `deploy.<x>` or
-  `batch(deploy.<x>, ...)`: blocking subscription, each batch sent through the target's
+  subscription, one commit per window; streaming `insert ... select` from `deploy.<x>`, a
+  streaming table or `batch(...)` of either: each batch sent through the target's
   `InputRouter`, waiting for queue space and `paused` while the target has no running task;
-  runtime state for `show queries`) and is the
+  after each delivery a table source's last fully delivered `commit_seq` is saved as the
+  query's cursor; runtime state for `show queries`) and is the
   `DeploymentDropHook` that stops and removes a dropped deployment's queries; `drop table`
   (`stop_queries_of` the table, then `TableStorage::drop_table`) and `drop query`
   (`drop_query`) stop queries generically by the endpoints recorded in the catalog, waiting

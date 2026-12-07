@@ -19,7 +19,7 @@ use crate::pulse_db::catalog::{
 };
 use crate::pulse_db::exchange::SubscriberMode;
 use crate::pulse_db::scheduler::task_scheduler::{SchedulerError, TaskScheduler};
-use crate::pulse_db::sql::batch::{BatchArgs, BatchSources};
+use crate::pulse_db::sql::batch::{stream_source, BatchArgs, BatchSources};
 use crate::pulse_db::sql::deploy::{
     convert_args, convert_columns, DeployError, DeploymentDropHook,
 };
@@ -34,6 +34,7 @@ use crate::pulse_db::sql::planner::{
 };
 use crate::pulse_db::sql::read_files::{ReadFiles, READ_FILES};
 use crate::pulse_db::sql::streaming::{QueryState, StreamingQueries};
+use crate::pulse_db::sql::table_follower::TableFollowers;
 use crate::pulse_db::sql::table_source::TableSources;
 use crate::pulse_db::storage::{StorageError, TableStorage};
 use crate::pulse_worker::function::FunctionSignature;
@@ -68,7 +69,7 @@ pub enum SqlError {
     #[error("create table ... as requires a batch(...) source in v1, got {0}")]
     CreateTableAsSource(String),
     #[error(
-        "insert ... select requires a deploy.<name> or batch(deploy.<name>, ...) source in v1, got {0}"
+        "insert ... select requires a deploy.<name>, streaming table or batch(...) source in v1, got {0}"
     )]
     StreamingInsertSource(String),
     #[error("statement cancelled")]
@@ -85,8 +86,8 @@ pub struct SqlEngine {
     storage: Arc<TableStorage>,
     drop_hook: Arc<dyn DeploymentDropHook>,
     sources: SourceRegistry,
-    /// Sources of streaming queries: `deploy.<name>` and `batch(deploy.<name>, ...)` over
-    /// blocking subscriptions.
+    /// Sources of streaming queries: `deploy.<name>` over blocking subscriptions, streaming
+    /// tables through table followers, and `batch(...)` of either.
     streaming_sources: SourceRegistry,
     queries: StreamingQueries,
     clock: Arc<dyn Clock>,
@@ -106,10 +107,8 @@ impl SqlEngine {
             .with_tables(Arc::new(TableSources::new(storage.clone())))
             .with_deployments(Arc::new(DeploymentSources::new(scheduler.clone())))
             .with_table_function(READ_FILES, Arc::new(ReadFiles::new()));
-        let blocking = DeploymentSources::with_mode(scheduler.clone(), SubscriberMode::Blocking);
-        let streaming_sources = SourceRegistry::new()
-            .with_deployments(Arc::new(blocking.clone()))
-            .with_table_function("batch", Arc::new(BatchSources::new(Arc::new(blocking))));
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let streaming_sources = streaming_sources(&scheduler, &storage, &clock);
         let queries = StreamingQueries::new(storage.clone(), CancellationToken::new());
         Self {
             scheduler,
@@ -119,7 +118,7 @@ impl SqlEngine {
             sources,
             streaming_sources,
             queries,
-            clock: Arc::new(SystemClock),
+            clock,
             insert_timeout: DEFAULT_INSERT_TIMEOUT,
         }
     }
@@ -149,6 +148,7 @@ impl SqlEngine {
 
     /// Replaces the clock `now()` is read from (the system clock by default).
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.streaming_sources = streaming_sources(&self.scheduler, &self.storage, &clock);
         self.clock = clock;
         self
     }
@@ -325,8 +325,9 @@ impl SqlEngine {
         Ok(())
     }
 
-    /// `create table <name> as (select ... from batch(deploy.x, n, 'interval') [where ...])`:
-    /// subscribes to the deployment's exchange as a blocking subscriber, creates the streaming
+    /// `create table <name> as (select ... from batch(<source>, n, 'interval') [where ...])`,
+    /// where the source is `deploy.x` or a streaming table: subscribes to the deployment's
+    /// exchange as a blocking subscriber (or opens a table follower), creates the streaming
     /// table with the query's output schema, records the query in the catalog and starts it in
     /// the background. Returns the query's id once it is registered. Errors if the table
     /// exists or the source is not `batch(...)`.
@@ -341,22 +342,9 @@ impl SqlEngine {
             return Err(CatalogError::TableExists(name.to_string()).into());
         }
         let source = match select_source(query)? {
-            SourceRef::TableFunction { name, args } if name == "batch" => {
-                BatchArgs::from_exprs(&args)
-                    .map_err(|e| PlanError::Source(Box::new(e)))?
-                    .source
-            }
+            source @ SourceRef::TableFunction { .. } => stream_endpoint(source)?,
             other => return Err(SqlError::CreateTableAsSource(other.to_string())),
         };
-        let deployment = source
-            .strip_prefix("deploy.")
-            .filter(|name| !name.contains('.'))
-            .ok_or_else(|| {
-                PlanError::Unsupported(format!(
-                    "batch() source {source} (only deploy.<name> streams are supported)"
-                ))
-            })?
-            .to_string();
 
         let query_start_ts = self.clock.now_micros();
         let planned = tokio::select! {
@@ -377,7 +365,7 @@ impl SqlEngine {
             sql: sql.to_string(),
             kind: QueryKind::CreateTableAs,
             query_start_ts,
-            sources: vec![QueryEndpoint::Deployment(deployment)],
+            sources: vec![source],
             target: QueryEndpoint::Table(name.to_string()),
             cursors: BTreeMap::new(),
         };
@@ -390,13 +378,19 @@ impl SqlEngine {
         }
         self.queries
             .start_create_table_as(&query, name.to_string(), pipeline);
+        // A source table dropped while the query was being registered stopped its queries
+        // before this one was in the catalog.
+        if let Some(err) = self.dropped_source_table(&query)? {
+            self.queries.stop_and_remove(&query.id);
+            return Err(err);
+        }
         Ok(query.id)
     }
 
     /// `insert into deploy.<deployment> [(columns)] select ... from <source> [where ...]`,
-    /// where the source is `deploy.x` (each batch passed through) or `batch(deploy.x, n,
-    /// 'interval')` (one insert per window): subscribes to the source's exchange as a
-    /// blocking subscriber, checks the query's output schema against the target's input
+    /// where the source is `deploy.x` or a streaming table (each batch passed through) or
+    /// `batch(<source>, n, 'interval')` (one insert per window): subscribes to the source's
+    /// exchange as a blocking subscriber (or opens a table follower), checks the query's output schema against the target's input
     /// schema, records the query in the catalog and starts it in the background. Returns the
     /// query's id once it is registered.
     async fn streaming_insert(
@@ -413,22 +407,14 @@ impl SqlEngine {
             .cloned()
             .ok_or_else(|| SchedulerError::NoInputSchema(deployment.to_string()))?;
         let source = match select_source(query)? {
-            SourceRef::Deployment { name } => name,
-            SourceRef::TableFunction { name, args } if name == "batch" => {
-                let source = BatchArgs::from_exprs(&args)
-                    .map_err(|e| PlanError::Source(Box::new(e)))?
-                    .source;
-                source
-                    .strip_prefix("deploy.")
-                    .filter(|name| !name.contains('.'))
-                    .ok_or_else(|| {
-                        PlanError::Unsupported(format!(
-                            "batch() source {source} (only deploy.<name> streams are supported)"
-                        ))
-                    })?
-                    .to_string()
+            SourceRef::Deployment { name } => QueryEndpoint::Deployment(name),
+            SourceRef::Table { name } => QueryEndpoint::Table(name),
+            source @ SourceRef::TableFunction { .. } => {
+                stream_endpoint(source).map_err(|e| match e {
+                    SqlError::CreateTableAsSource(s) => SqlError::StreamingInsertSource(s),
+                    other => other,
+                })?
             }
-            other => return Err(SqlError::StreamingInsertSource(other.to_string())),
         };
 
         let query_start_ts = self.clock.now_micros();
@@ -449,7 +435,7 @@ impl SqlEngine {
             sql: sql.to_string(),
             kind: QueryKind::StreamingInsert,
             query_start_ts,
-            sources: vec![QueryEndpoint::Deployment(source)],
+            sources: vec![source],
             target: QueryEndpoint::Deployment(deployment.to_string()),
             cursors: BTreeMap::new(),
         };
@@ -472,7 +458,23 @@ impl SqlEngine {
             self.queries.stop_and_remove(&query.id);
             return Err(SchedulerError::DeploymentNotFound(name.to_string()).into());
         }
+        if let Some(err) = self.dropped_source_table(&query)? {
+            self.queries.stop_and_remove(&query.id);
+            return Err(err);
+        }
         Ok(query.id)
+    }
+
+    /// The error to report if a source table of `query` no longer exists.
+    fn dropped_source_table(&self, query: &StreamingQuery) -> Result<Option<SqlError>, SqlError> {
+        for source in &query.sources {
+            if let QueryEndpoint::Table(name) = source {
+                if self.catalog.table(name)?.is_none() {
+                    return Ok(Some(CatalogError::TableNotFound(name.clone()).into()));
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// A short id not used by any streaming query in the catalog.
@@ -664,6 +666,44 @@ impl SqlEngine {
             );
         }
         Ok(rows.into_values().collect())
+    }
+}
+
+/// The sources of streaming queries: `deploy.<name>` over blocking subscriptions, streaming
+/// tables through table followers (pruning with `clock`'s `now()`), and `batch(...)` of either.
+fn streaming_sources(
+    scheduler: &TaskScheduler,
+    storage: &Arc<TableStorage>,
+    clock: &Arc<dyn Clock>,
+) -> SourceRegistry {
+    let blocking = Arc::new(DeploymentSources::with_mode(
+        scheduler.clone(),
+        SubscriberMode::Blocking,
+    ));
+    let followers = Arc::new(TableFollowers::with_clock(storage.clone(), clock.clone()));
+    let streams = SourceRegistry::new()
+        .with_deployments(blocking.clone())
+        .with_tables(followers.clone());
+    streams
+        .clone()
+        .with_table_function("batch", Arc::new(BatchSources::new(Arc::new(streams))))
+}
+
+/// The endpoint read by a `batch(<source>, n, 'interval')` source: a deployment or a table.
+/// Errors with [`SqlError::CreateTableAsSource`] for other table functions.
+fn stream_endpoint(source: SourceRef) -> Result<QueryEndpoint, SqlError> {
+    match source {
+        SourceRef::TableFunction { name, args } if name == "batch" => {
+            let source = BatchArgs::from_exprs(&args)
+                .map_err(|e| PlanError::Source(Box::new(e)))?
+                .source;
+            match stream_source(&source)? {
+                SourceRef::Deployment { name } => Ok(QueryEndpoint::Deployment(name)),
+                SourceRef::Table { name } => Ok(QueryEndpoint::Table(name)),
+                other => Err(SqlError::CreateTableAsSource(other.to_string())),
+            }
+        }
+        other => Err(SqlError::CreateTableAsSource(other.to_string())),
     }
 }
 

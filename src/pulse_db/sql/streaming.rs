@@ -10,6 +10,10 @@
 //! [`InputRouter`]: it waits while the target's input queues are full (backpressuring the
 //! source exchange) and pauses while the target has no running task, never timing out.
 //!
+//! A source can also be a streaming table, read by a table follower (raw or under `batch()`,
+//! see `sql::table_follower`): after each batch is delivered (committed or sent), the last
+//! fully delivered `commit_seq` of the table is saved as the query's cursor in the catalog.
+//!
 //! A query is stopped and removed from the catalog when one of its endpoints (a source or
 //! its target) is dropped: a deployment ([`DeploymentDropHook`]) or a table
 //! ([`StreamingQueries::stop_queries_of`]), or when the query itself is dropped
@@ -64,6 +68,25 @@ struct Entry {
     task: Option<JoinHandle<()>>,
 }
 
+/// The cursor of a query's table source: the last `commit_seq` saved in the catalog.
+struct Cursor {
+    table: String,
+    saved: u64,
+}
+
+impl Cursor {
+    /// The cursor of `query`'s table source, if it reads a table.
+    fn of(query: &StreamingQuery) -> Option<Self> {
+        query.sources.iter().find_map(|source| match source {
+            QueryEndpoint::Table(table) => Some(Self {
+                table: table.clone(),
+                saved: query.cursors.get(table).copied().unwrap_or(0),
+            }),
+            QueryEndpoint::Deployment(_) => None,
+        })
+    }
+}
+
 struct Inner {
     storage: Arc<TableStorage>,
     shutdown: CancellationToken,
@@ -106,6 +129,7 @@ impl StreamingQueries {
         mut pipeline: SelectPipeline,
     ) {
         let id = query.id.clone();
+        let mut cursor = Cursor::of(query);
         let ct = self.inner.shutdown.child_token();
         // Spawned while holding the lock so the entry exists before the task can update it.
         let mut queries = self.lock();
@@ -128,6 +152,7 @@ impl StreamingQueries {
                             error!(query = %id, table = %table, error = %err, "commit failed");
                             break Some(QueryState::Failed);
                         }
+                        this.save_cursor(&id, &mut cursor, &pipeline);
                     }
                     Ok(None) => break Some(QueryState::Finished),
                     Err(err) => {
@@ -168,6 +193,7 @@ impl StreamingQueries {
         mut pipeline: SelectPipeline,
     ) {
         let id = query.id.clone();
+        let mut cursor = Cursor::of(query);
         let ct = self.inner.shutdown.child_token();
         // Spawned while holding the lock so the entry exists before the task can update it.
         let mut queries = self.lock();
@@ -215,6 +241,7 @@ impl StreamingQueries {
                     }
                     break Some(QueryState::Failed);
                 }
+                this.save_cursor(&id, &mut cursor, &pipeline);
             };
             match state {
                 Some(state) => {
@@ -255,6 +282,30 @@ impl StreamingQueries {
                 }
                 sent => return sent,
             }
+        }
+    }
+
+    /// Saves the pipeline's table-follower progress as query `id`'s cursor once it moves
+    /// forward; called after a batch is delivered to the target.
+    fn save_cursor(&self, id: &str, cursor: &mut Option<Cursor>, pipeline: &SelectPipeline) {
+        let (Some(cursor), Some(through)) = (cursor.as_mut(), pipeline.delivered_through()) else {
+            return;
+        };
+        if through <= cursor.saved {
+            return;
+        }
+        match self
+            .inner
+            .storage
+            .catalog()
+            .set_query_cursor(id, &cursor.table, through)
+        {
+            Ok(()) => {
+                debug!(query = %id, table = %cursor.table, commit_seq = through, "saved cursor");
+                cursor.saved = through;
+            }
+            // At-least-once: the next save covers it; a dropped query is stopped anyway.
+            Err(err) => debug!(query = %id, error = %err, "cannot save cursor"),
         }
     }
 
